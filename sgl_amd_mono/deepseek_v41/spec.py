@@ -158,6 +158,10 @@ SGLANG_READS = {
         "SGLANG_HIP_DSV41_INDEX_K_PAGE8",
         "SGLANG_SIMULATE_UNIFORM_EXPERTS",
         "SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS",
+        # DSpark's extra static verify widths (``_wide_widths``)
+        "envs",
+        "SGLANG_DSPARK_VERIFY_WIDTHS",
+        "SGLANG_DSPARK_VERIFY_WIDTH_MAX_BS",
     ),
     # an index source's compressor, between K1 and K2
     "srt/layers/attention/deepseek_v4_backend.py": (
@@ -492,10 +496,12 @@ def _wide_widths() -> tuple[int, ...]:
     MONO_MAX (every width up to WIDE_MAX without graphs), read once its configuration is
     published. Before that (when the binding aligns the capture sizes) there are none, so
     the capture sizes stay the monokernel's and the asm layers take the captured sizes as
-    they are. None either on a server that cannot run them (``_wide_off``, logged): the
-    monokernel keeps its widths."""
+    they are. DSpark's extra static verify widths (SGLANG_DSPARK_VERIFY_WIDTHS) add
+    their rows up to their batch limit, as SGLang's binding routes them. None either on a
+    server that cannot run them (``_wide_off``, logged): the monokernel keeps its widths."""
     if not WIDE:
         return ()
+    from sglang.srt.environ import envs
     from sglang.srt.model_executor.cuda_graph_config import Backend
     from sglang.srt.runtime_context import get_context, get_exec, get_spec
 
@@ -516,14 +522,30 @@ def _wide_widths() -> tuple[int, ...]:
     tokens = (
         int(sp.speculative_num_draft_tokens or 1) if sp.speculative_algorithm else 1
     )
+    # (tokens a request, the largest batch; None: every batch)
+    widths = [(tokens, None)]
+    if sp.speculative_algorithm == "DSPARK":
+        max_bs = envs.SGLANG_DSPARK_VERIFY_WIDTH_MAX_BS.get()
+        widths += [
+            (int(w), max_bs)
+            for w in envs.SGLANG_DSPARK_VERIFY_WIDTHS.get()
+            if str(w).strip()
+        ]
     graph = get_exec().graph.cuda_graph_config
     if graph is None or graph.decode.backend == Backend.DISABLED:
-        rows = range(MONO_MAX + 1, WIDE_MAX + 1)
+        rows = [
+            w
+            for w in range(MONO_MAX + 1, WIDE_MAX + 1)
+            if any(w % t == 0 and (m is None or w // t <= m) for t, m in widths)
+        ]
     else:
-        rows = [tokens * bs for bs in graph.decode.bs or []]
-    return tuple(
-        sorted({w for w in rows if MONO_MAX < w <= WIDE_MAX and w % tokens == 0})
-    )
+        rows = [
+            t * bs
+            for t, m in widths
+            for bs in graph.decode.bs or []
+            if m is None or bs <= m
+        ]
+    return tuple(sorted({w for w in rows if MONO_MAX < w <= WIDE_MAX}))
 
 
 def _qkv_linears(attn) -> list:
