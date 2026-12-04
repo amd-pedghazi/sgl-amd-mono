@@ -822,6 +822,11 @@ def _launch(
             L.comp = pool.get_extra_key_buffer(L.i).view(torch.uint8)
             L.comp_block = pool.get_extra_key_page_size(L.i)
     if pending_post[1].shape[0] > MONO_MAX:
+        if asm is None:
+            raise RuntimeError(
+                f"monokernel: layer {L.i}: a step of {pending_post[1].shape[0]} rows, "
+                f"but the build has no asm decode layers (built widths up to {MONO_MAX})"
+            )
         return asm.layer(
             L=L, plan=plan, positions=positions, forward_batch=forward_batch,
             pending_post=pending_post, prev_pre=prev_pre, capture=capture,

@@ -5,6 +5,7 @@ and its model refusal reasons; SGLang checks its declared requirements, as for e
 
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 try:
@@ -180,6 +181,20 @@ def test_the_wide_path_refuses_no_model(monkeypatch):
         for k in ("weight", "scale")
     }
     assert dsv41.SPEC.model_disable_reasons(model, FLASH, seen) == []
+
+
+def test_a_step_above_48_rows_needs_the_asm_layers():
+    rows = torch.empty(dsv41.MONO_MAX + 1, 1)
+    with pytest.raises(RuntimeError, match="no asm decode layers"):
+        dsv41._launch(
+            runner=None,
+            L=SimpleNamespace(i=3, swa=object()),
+            plan=None,
+            positions=None,
+            forward_batch=None,
+            pending_post=(None, rows, None, None),
+            prev_pre=None,
+        )
 
 
 def test_pd_runs_on_a_mori_decode_server_only():
