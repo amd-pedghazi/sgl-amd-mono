@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Adapted from vllm-project/vllm#65421 at 7ba343d8 (Apache-2.0):
-# vllm/models/deepseek_v41/amd/asm/kernels/build.py (changed: cache directory, docstring)
+# vllm/models/deepseek_v41/amd/asm/kernels/build.py (changed: cache directory, cache key, docstring)
 # mypy: ignore-errors
 # ruff: noqa: E501  (one asm instruction or template line per source line)
 """Assemble and link the generated gfx950 kernels, and reach HIP through ctypes.
 
 Kernels are generated per process at first use (some depend on the TP rank or the model's max length), assembled
-with clang and linked with ld.lld into code objects cached by source hash under $SGLANG_AMD_MONO_ASM_CACHE (default ~/.cache/sgl_amd_mono/dsv41_asm).
+with clang and linked with ld.lld into code objects cached by a hash of the source, the flags and the tools' versions under
+$SGLANG_AMD_MONO_ASM_CACHE (default ~/.cache/sgl_amd_mono/dsv41_asm).
 vLLM's TP workers build the same kernels at once: every build writes per-process files and renames atomically,
 and the runner construction is serialised with ``build_lock()`` so one rank builds and the others hit the cache."""
 
@@ -53,6 +54,9 @@ def _tool(name: str) -> str | None:
 
 
 _tools: dict = {}
+_versions: dict = {}  # a tool's path: its --version output
+_ASSEMBLE = ("-x", "assembler", "-target", "amdgcn-amd-amdhsa", "-mcpu=gfx950", "-c")
+_LINK = ("-shared",)
 
 
 def toolchain_missing() -> str | None:
@@ -64,12 +68,18 @@ def toolchain_missing() -> str | None:
 
 
 def build(src: str, name: str) -> bytes:
-    """Assemble + link ``src`` → code object bytes, cached by source hash."""
+    """Assemble + link ``src`` → code object bytes, cached by source, flags and tool versions."""
     if toolchain_missing():
         raise FileNotFoundError(
             f"building the asm decode kernels needs {toolchain_missing()}"
         )
-    h = hashlib.sha1(src.encode()).hexdigest()[:12]
+    for t in _tools.values():
+        if t not in _versions:
+            _versions[t] = subprocess.run(
+                [t, "--version"], capture_output=True, text=True, check=True
+            ).stdout
+    key = "\0".join([src, *_ASSEMBLE, *_LINK, *(_versions[t] for t in _tools.values())])
+    h = hashlib.sha1(key.encode()).hexdigest()[:12]
     base = os.path.join(cache_dir(), f"{name}-{h}")
     co = base + ".co"
     if not os.path.exists(co):
@@ -78,18 +88,7 @@ def build(src: str, name: str) -> bytes:
         with open(tmp + ".s", "w") as f:
             f.write(src)
         r = subprocess.run(
-            [
-                _tools["clang"],
-                "-x",
-                "assembler",
-                "-target",
-                "amdgcn-amd-amdhsa",
-                "-mcpu=gfx950",
-                "-c",
-                tmp + ".s",
-                "-o",
-                tmp + ".o",
-            ],
+            [_tools["clang"], *_ASSEMBLE, tmp + ".s", "-o", tmp + ".o"],
             capture_output=True,
             text=True,
         )
@@ -98,7 +97,7 @@ def build(src: str, name: str) -> bytes:
                 f"assemble failed ({tmp}.s):\n" + "\n".join(r.stderr.splitlines()[:12])
             )
         r = subprocess.run(
-            [_tools["lld"], "-shared", tmp + ".o", "-o", tmp + ".co"],
+            [_tools["lld"], *_LINK, tmp + ".o", "-o", tmp + ".co"],
             capture_output=True,
             text=True,
         )
