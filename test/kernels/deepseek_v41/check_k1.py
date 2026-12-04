@@ -21,6 +21,7 @@ from check_ffn import (
     finish,
     make_weights,
     mono_weights,
+    replay_growth,
     seam_inputs,
 )
 
@@ -331,11 +332,14 @@ def main():
         # the k1 launch's outputs; a control graph copies them without the launch
         outs = [r.q[:M], r.res_mid[:M], r.post_a[:M], r.comb_a[:M], r.pre_a[:M]]
 
+        # the control takes torch's one-time capture allocation, so the launch's must grow by 0 B;
         # control_graph stays referenced so the capture below cannot reuse its pool
-        control, control_graph = captured_growth(
+        control, _, control_graph = captured_growth(
             fn=lambda: [d.copy_(d) for d in outs], dev=dev
         )
-        capture, graph = captured_growth(fn=launch, dev=dev)
+        capture, capture_dev, graph = captured_growth(fn=launch, dev=dev)
+        # replays only, before the checks below allocate or free anything
+        replays, replays_dev = replay_growth(graph=graph, dev=dev)
         diff = dict(
             res=0, aux=0, x8=0, x8s=0, nope=0, scale=0, rope=0, replay=0, normed=0
         )
@@ -489,24 +493,16 @@ def main():
                 q_cos, torch.nn.functional.cosine_similarity(qk, qr, dim=0).item()
             )
             q_rel = max(q_rel, ((qk - qr).norm() / qr.norm()).item())
-        # replays allocate nothing beyond the first (RFC section 9)
-        graph.replay()
-        torch.cuda.synchronize()
-        base_alloc = torch.cuda.memory_allocated(dev)
-        for _ in range(64):
-            graph.replay()
-        torch.cuda.synchronize()
-        replays = torch.cuda.memory_allocated(dev) - base_alloc
         del graph
         bad = ([] if ok else ["wqkv route"]) + [k for k, v in diff.items() if v]
-        bad += ["allocator"] if capture > control or replays > 0 else []
+        bad += ["memory"] if max(capture, capture_dev, replays, replays_dev) > 0 else []
         bad += (["mix"] if mix > MIX_TOL else []) + (
             ["q"] if q_cos < Q_COS or q_rel > Q_REL else []
         )
         bad += ["qr"] if qr_rel > QR_REL else []
         if rank == 0:
             print(f"M={M:2d} {vname:7s} {'PASS' if not bad else 'FAIL ' + ','.join(bad)} | qr rel {qr_rel:.1e} | wqkv_a {route} | differing: "
-                  f"{diff} alloc(cap {capture} ctrl {control} rep {replays}) | pre/post/comb max|d| {mix:.2e} (bound {MIX_TOL:.0e}) | q cos {q_cos:.7f} "
+                  f"{diff} alloc peak / dev(cap {capture} / {capture_dev} ctrl {control} rep {replays} / {replays_dev}) | pre/post/comb max|d| {mix:.2e} (bound {MIX_TOL:.0e}) | q cos {q_cos:.7f} "
                   f"rel {q_rel:.2e}", flush=True)  # fmt: skip
         fails += [f"M={M} {vname} {b}" for b in bad]
     finish(fails, dev)

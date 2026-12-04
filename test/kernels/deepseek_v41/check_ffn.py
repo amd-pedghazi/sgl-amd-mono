@@ -1,6 +1,7 @@
 """Check the mono FFN launch's numerics and graph replay against SGLang's ops on gfx950 (torchrun, TP2 or TP4)."""
 
 import argparse
+import gc
 import os
 import sys
 
@@ -301,15 +302,44 @@ def timeline_report(M, tl) -> str:
     return "\n".join(lines)
 
 
+def _settled(dev):
+    """(allocated, device free) bytes after torch.cuda.graph's own gc.collect() and empty_cache(),
+    with the peak reset, so later growth is new memory."""
+    gc.collect()
+    torch.cuda.synchronize(dev)
+    torch.cuda.empty_cache()
+    torch.cuda.reset_peak_memory_stats(dev)
+    return torch.cuda.memory_allocated(dev), torch.cuda.mem_get_info(dev)[0]
+
+
+def _grown(dev, before):
+    """(the allocator's peak growth, the drop in device free memory) since ``_settled``."""
+    torch.cuda.synchronize(dev)
+    allocated, free = before
+    return (
+        torch.cuda.max_memory_allocated(dev) - allocated,
+        free - torch.cuda.mem_get_info(dev)[0],
+    )
+
+
 def captured_growth(fn, dev):
-    """Return (bytes the allocator grew while capturing fn, the captured graph)."""
-    torch.cuda.synchronize()
-    before = torch.cuda.memory_allocated(dev)
-    g = torch.cuda.CUDAGraph()
+    """Return (the allocator's peak growth, the drop in device free memory, the graph) of capturing
+    fn. The graph is instantiated at its first replay, so HIP's own graph memory is not counted."""
+    before = _settled(dev)
+    g = torch.cuda.CUDAGraph(keep_graph=True)
     with torch.cuda.graph(g):
         fn()
-    torch.cuda.synchronize()
-    return torch.cuda.memory_allocated(dev) - before, g
+    return *_grown(dev, before), g
+
+
+def replay_growth(graph, dev, n=64):
+    """Return (the allocator's peak growth, the drop in device free memory) of n replays of graph,
+    after the first replay, which instantiates it."""
+    graph.replay()
+    before = _settled(dev)
+    for _ in range(n):
+        graph.replay()
+    return _grown(dev, before)
 
 
 def main():
@@ -419,18 +449,15 @@ def main():
     torch.cuda.synchronize()
     ref = [t.clone() for s in steps for t in s[5]]
 
-    # the same output copies without the launches: what torch's capture itself allocates;
+    # the same output copies without the launches take torch's one-time capture allocation,
+    # so the launches' capture must grow by 0 B;
     # control_graph stays referenced so the capture below cannot reuse its pool
-    control, control_graph = captured_growth(
+    control, _, control_graph = captured_growth(
         fn=lambda: [d.copy_(d) for s in steps for d in s[5]], dev=dev
     )
-    capture, graph = captured_growth(fn=run_all, dev=dev)
+    capture, capture_dev, graph = captured_growth(fn=run_all, dev=dev)
     # replays only, before the checks below allocate or free anything
-    after_capture = torch.cuda.memory_allocated(dev)
-    for _ in range(64):
-        graph.replay()
-    torch.cuda.synchronize()
-    replays = torch.cuda.memory_allocated(dev) - after_capture
+    replays, replays_dev = replay_growth(graph=graph, dev=dev)
     bad_replays = 0
     for i in range(args.replays):
         graph.replay()
@@ -440,15 +467,14 @@ def main():
             bad_replays += sum(not torch.equal(a, b) for a, b in zip(got, ref))
     if rank == 0:
         print(f"replay check: {args.replays} replays of widths {WIDTHS} in one graph, outputs sampled "
-              f"every 50 replays: {bad_replays} mismatching checks; allocator capture {capture} B "
-              f"(control {control}), replays {replays} B",
+              f"every 50 replays: {bad_replays} mismatching checks; allocator peak / device drop: capture "
+              f"{capture} / {capture_dev} B (control {control}), replays {replays} / {replays_dev} B",
               flush=True)  # fmt: skip
     if bad_replays:
         fails.append("replay")
-    # A replay may release memory; only an increase is growth.
-    if capture > control or replays > 0:
+    if max(capture, capture_dev, replays, replays_dev) > 0:
         fails.append(
-            f"allocator grew: capture {capture} (control {control}), replays {replays}"
+            f"memory grew: capture {capture} / {capture_dev}, replays {replays} / {replays_dev}"
         )
     finish(fails, dev)
 
