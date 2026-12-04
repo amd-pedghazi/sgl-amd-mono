@@ -44,6 +44,7 @@ the reserved dummy slot, as the normal path does.
 from __future__ import annotations
 
 import importlib.util
+import logging
 import os
 import re
 from typing import Any
@@ -74,6 +75,8 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
 
 from sgl_amd_mono.common.plan import BLOCKS
 from sgl_amd_mono.deepseek_v41 import CANDIDATES, HF_CONFIG, fused
+
+logger = logging.getLogger(__name__)
 
 MAX_ROWS = 48  # the rows a launch takes at most (``layer.MAX_TOKENS``)
 # the monokernel runs steps of up to MONO_MAX rows; with SGLANG_AMD_MONO_ASM_WIDE=1 (TP4),
@@ -468,16 +471,20 @@ def _model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
             "the shared expert's FP8 checkpoint tensors were not seen at load "
             f"(layers {unseen})"
         )
-    if WIDE:
-        from sgl_amd_mono.deepseek_v41.asm.kernels.build import toolchain_missing
-
-        if get_parallel().tp_size != 4:
-            reasons.append("SGLANG_AMD_MONO_ASM_WIDE: the asm decode layers need TP4")
-        if missing := toolchain_missing():
-            reasons.append(
-                f"SGLANG_AMD_MONO_ASM_WIDE: building the asm kernels needs {missing}"
-            )
     return reasons
+
+
+def _wide_off() -> str | None:
+    """Why this server cannot run the asm decode layers, or None."""
+    from sglang.srt.runtime_context import get_parallel
+
+    from sgl_amd_mono.deepseek_v41.asm.kernels.build import toolchain_missing
+
+    if get_parallel().tp_size != 4:
+        return "the asm decode layers need TP4"
+    if missing := toolchain_missing():
+        return f"building the asm kernels needs {missing}"
+    return None
 
 
 def _wide_widths() -> tuple[int, ...]:
@@ -485,7 +492,8 @@ def _wide_widths() -> tuple[int, ...]:
     MONO_MAX (every width up to WIDE_MAX without graphs), read once its configuration is
     published. Before that (when the binding aligns the capture sizes) there are none, so
     the capture sizes stay the monokernel's and the asm layers take the captured sizes as
-    they are."""
+    they are. None either on a server that cannot run them (``_wide_off``, logged): the
+    monokernel keeps its widths."""
     if not WIDE:
         return ()
     from sglang.srt.model_executor.cuda_graph_config import Backend
@@ -496,6 +504,13 @@ def _wide_widths() -> tuple[int, ...]:
         ctx.is_config_namespace_published("exec")
         and ctx.is_config_namespace_published("spec")
     ):
+        return ()
+    if off := _wide_off():
+        logger.warning(
+            "SGLANG_AMD_MONO_ASM_WIDE=1: %s; steps above %d rows run SGLang's layers",
+            off,
+            MONO_MAX,
+        )
         return ()
     sp = get_spec()
     tokens = (
