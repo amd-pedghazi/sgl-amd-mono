@@ -146,7 +146,9 @@ def _wide_server(monkeypatch, *, tp=4, missing=None):
     exec_ = SimpleNamespace(
         graph=SimpleNamespace(cuda_graph_config=SimpleNamespace(decode=decode))
     )
-    spec = SimpleNamespace(speculative_algorithm=None, speculative_num_draft_tokens=None)
+    spec = SimpleNamespace(
+        speculative_algorithm=None, speculative_num_draft_tokens=None
+    )
     ctx = SimpleNamespace(is_config_namespace_published=lambda name: True)
     monkeypatch.setattr(dsv41, "WIDE", True)
     monkeypatch.setattr(rc, "get_context", lambda: ctx)
