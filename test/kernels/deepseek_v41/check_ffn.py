@@ -303,8 +303,8 @@ def timeline_report(M, tl) -> str:
 
 
 def _settled(dev):
-    """(allocated, device free) bytes after torch.cuda.graph's own gc.collect() and empty_cache(),
-    with the peak reset, so later growth is new memory."""
+    """(allocated, device free) bytes after the gc.collect() and empty_cache() that torch.cuda.graph
+    may run on entry, with the peak reset, so later growth is new memory."""
     gc.collect()
     torch.cuda.synchronize(dev)
     torch.cuda.empty_cache()
