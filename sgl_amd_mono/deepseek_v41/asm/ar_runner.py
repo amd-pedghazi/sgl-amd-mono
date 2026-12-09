@@ -422,7 +422,7 @@ class WoBAllReduce:
             (wob_ar.FLAG_BYTES, 2),
         )  # for IPC diagnostics
         self.k = {}
-        for wire in ("bf16", "fp8"):
+        for wire in ("bf16", "fp8", "i4f8"):
             d = wob_ar.source(rank, wire, knock=knock, halt=halt)
             self.k[wire] = Kernel(d["name"], d["src"], d["ka"])
         self.dummy = torch.zeros(64, dtype=torch.uint8, device="cuda")
@@ -502,7 +502,7 @@ class CombAllReduce:
         self.flags_mine = mine["flags"]
         self.flag_layout = (comb_ar.FLAG_BYTES, 2)  # for IPC diagnostics
         self.k = {}
-        for wire in ("bf16", "fp8"):
+        for wire in ("bf16", "fp8", "i4f8"):
             for yb in (False, True):
                 d = comb_ar.source(rank, wire, stop=stop, y_bf16=yb, halt=halt)
                 self.k[wire, yb] = Kernel(d["name"], d["src"], d["ka"])

@@ -16,17 +16,22 @@ MAX_M rows and shared by the layers, and one CombAllReduce), with the asm K1 one
 AsmK1 (one K1Runner and one WoBAllReduce), and each layer's weights. Every rank makes
 the same launches in the same order.
 
-``SGLANG_AMD_MONO_ASM_WIRE``: "bf16" (default, exact as the custom all-reduce) or
-"fp8" (MXFP8) for the asm all-reduces. ``SGLANG_AMD_MONO_ASM_K2`` picks K2's chain
+``SGLANG_AMD_MONO_ASM_WIRE``: "bf16" (default, exact as the custom all-reduce), "fp8"
+(MXFP8) or "i4f8" (INT4 with a bf16 scale per 32 elements on the reduce-scatter hop, MXFP8
+on the all-gather hop) for the asm all-reduces, or a rows rule such as "bf16<128:i4f8"
+(bf16 below 128 rows, i4f8 from 128). ``SGLANG_AMD_MONO_ASM_K2`` picks K2's chain
 (``k2.py``). ``SGLANG_AMD_MONO_ASM_CHECK=<dir>`` (tests, eager only): every wide
 layer also runs SGLang's FFN half on the same K1 outputs and appends their per-token
 differences to ``<dir>/rank<r>.jsonl``.
 """
 
 import json
+import logging
 import os
 
 import torch
+
+logger = logging.getLogger(__name__)
 
 MAX_M = 256
 HC = 4
@@ -83,11 +88,37 @@ SGLANG_READS = {
 RES_REL, X_REL, TIE_FIRST, TIE_LATER = 0.02, 0.12, 5e-3, 1e-2
 
 
+WIRE_NAMES = ("bf16", "fp8", "i4f8")
+
+
 def wire() -> str:
+    """The all-reduces' wire: "bf16" (default), "fp8", "i4f8", or a rows rule ``<a><N:<b>``
+    (wire a below N rows, wire b from N rows, e.g. ``bf16<128:i4f8``)."""
     w = os.environ.get("SGLANG_AMD_MONO_ASM_WIRE", "bf16")
-    if w not in ("bf16", "fp8"):
-        raise ValueError(f"SGLANG_AMD_MONO_ASM_WIRE={w!r}: bf16 or fp8")
+    parse_wire_rule(w)
     return w
+
+
+def parse_wire_rule(w: str) -> tuple[str, int, str]:
+    """(wire below, rows, wire from) of a wire setting; a plain wire = (w, 0, w)."""
+    if "<" in w:
+        lo, rest = w.split("<", 1)
+        n, _, hi = rest.partition(":")
+        if lo not in WIRE_NAMES or hi not in WIRE_NAMES or not n.isdigit():
+            raise ValueError(
+                f"SGLANG_AMD_MONO_ASM_WIRE={w!r}: <wire><rows:<wire> with wires {WIRE_NAMES}"
+            )
+        return lo, int(n), hi
+    if w not in WIRE_NAMES:
+        raise ValueError(
+            f"SGLANG_AMD_MONO_ASM_WIRE={w!r}: {', '.join(WIRE_NAMES)} or a rows rule"
+        )
+    return w, 0, w
+
+
+def wire_for(rule: str, m: int) -> str:
+    lo, n, hi = parse_wire_rule(rule)
+    return hi if m >= n else lo
 
 
 def k1_chain() -> str | None:
@@ -196,6 +227,8 @@ class AsmLayers:
         if tp != 4:
             raise ValueError(f"the asm decode layers are written for TP4, not TP{tp}")
         self.rank, self.wire = rank, wire()
+        if rank == 0:
+            logger.info("asm wide path: all-reduce wire %s", self.wire)
         self.guard = AsmGuard(rank, cpu_group, 4, deadline_s=deadline_s)
         from sgl_amd_mono.deepseek_v41.asm.k2 import AsmK2
 
@@ -237,6 +270,7 @@ class AsmLayers:
         """K1 then K2 of layer ``L``: what ``spec._launch`` returns."""
         m = pending_post[1].shape[0]
         assert m <= MAX_M, m
+        wire_m = wire_for(self.wire, m)
         if self.k1 is None:
             k1 = attention_half(
                 L=L, positions=positions, forward_batch=forward_batch,
@@ -250,7 +284,7 @@ class AsmLayers:
         x_attn, residual, post_a, comb_a, pre_a = (t.contiguous() for t in k1)
         out = self.k2(
             w=self._w[L.i], x_attn=x_attn, residual=residual, post_a=post_a,
-            comb_a=comb_a, pre_a=pre_a, wire=self.wire,
+            comb_a=comb_a, pre_a=pre_a, wire=wire_m,
         )  # fmt: skip
         if self.check_dir is not None:
             self._check(L, forward_batch, k1, out)
@@ -290,7 +324,7 @@ class AsmLayers:
             w=self._w1[L.i], L=L, x=x, residual=residual, post=post, comb=comb,
             prev_pre=prev_pre, pos=pos, slot=slot,
             caches=(L.swa, L.swa_block, L.comp, L.comp_block), keys=keys, index=index,
-            wire=self.wire,
+            wire=wire_for(self.wire, m),
         )  # fmt: skip
         aux = None if capture is None else capture(L, m)
         if aux is not None:

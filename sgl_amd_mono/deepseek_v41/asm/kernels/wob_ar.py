@@ -40,6 +40,13 @@ every rank runs the same launches. Single-buffered, safe for the same reason
 as ar2's: a rank's next push into a slot needs a flag that the slot's reader
 only sends after reading it. Each wait has the guard's deadline and fail-stop
 (asm/guard.py; kernarg guard, after gemv8's and the IPC pointers).
+
+Wire "i4f8" = the fp8 wire with symmetric INT4 codes on the reduce-scatter hop (8 nibbles =
+one dword per lane, the first 256 B of a 1 KB chunk) and one bf16 scale per token (its 32
+columns = lanes l, l ^ 16, l ^ 32, l ^ 48; amax / 7, RNE to bf16; codes = round(x / scale) in
+[-8, 7]) at byte 512 + 2 t of the same chunk (16 tokens x 2 B = 32 B; the SC_OFF region
+stays unused). Owner: own tile exact + 3 dequantised, fp32 in rank order, quantised once to
+fp8 for hop 1, every rank writes bf16(dequant). Buffers unchanged.
 """
 
 from sgl_amd_mono.deepseek_v41.asm.guard import SITES, WaitGuard
@@ -77,12 +84,17 @@ def source(
     """Rank R's kernel. knock (timing only, wrong results): "ar" = WO_B1 + the
     epilogue stores only (no flags, no tail). halt=False (tests only): a failed
     wait ends its wave instead of stopping the launch."""
-    assert wire in ("bf16", "fp8") and 0 <= R < 4
+    assert wire in ("bf16", "fp8", "i4f8") and 0 <= R < 4
     name = name or f"wob_ar_{wire}_r{R}" + "".join(f"_k{k}" for k in sorted(knock)) + (
         "" if halt else "_nohalt"
     )
     peers = [d for d in range(4) if d != R]
     fp8 = wire == "fp8"
+    # i4f8: INT4 on the reduce-scatter hop (epilogue push -> owner), fp8 on the all-gather hop
+    # (owner -> peers' land2); the two hops use separate landing buffers
+    rs_i4 = wire == "i4f8"
+    ag_f8 = wire in ("fp8", "i4f8")
+    I4_SC = 512  # INT4 hop: the token scales' byte offset inside a chunk
     LAND, LAND2, FLAGS = 72, 80, 88  # SGPR pairs of land[d] (+2d), land2[d], flags[d]
     SEQ, TMP, TGT = 96, 97, 98  # s98:99: land[w] (epilogue), flags[w] (tail)
     c = []
@@ -171,6 +183,53 @@ def source(
             A(f"  v_and_b32 v{t + k}, 0xff, v{t + k}")
             A(f"  v_lshl_or_b32 v{t}, v{t + k}, {8 * k}, v{t}")
 
+    def quant4(f, code, scale, sf, inv, nop):
+        """8 f32 v[f..] (clobbered) → INT4 codes (8 nibbles) in v[code], the token's bf16 scale (packed, lo = hi)
+        in v[scale], its f32 value in v[sf]; amax over the token's 32 columns (lanes l, l ^ 16, l ^ 32, l ^ 48) as
+        quant() does; v[inv]: temp."""
+        a = inv
+        A(f"  v_max_f32 v{a}, |v{f}|, |v{f + 1}|")
+        for i in range(2, 8):
+            A(f"  v_max_f32 v{a}, v{a}, |v{f + i}|")
+        for sw in ("v_permlane32_swap_b32", "v_permlane16_swap_b32"):
+            A(f"  v_mov_b32 v{sf}, v{a}")
+            nop(2)
+            A(f"  {sw} v{a}, v{sf}")
+            nop(4)
+            A(f"  v_max_f32 v{a}, v{a}, v{sf}")
+        A(f"  v_max_f32 v{a}, 0x00800000, v{a}")
+        A(f"  v_mul_f32 v{sf}, 0x3e124925, v{a}")  # amax / 7
+        A(f"  v_cvt_pk_bf16_f32 v{scale}, v{sf}, v{sf}")  # bf16 RNE scale
+        A(f"  v_lshlrev_b32 v{sf}, 16, v{scale}")  # its f32 value
+        A(f"  v_rcp_f32 v{inv}, v{sf}")
+        A("  s_nop 0")
+        for i in range(8):
+            A(f"  v_mul_f32 v{f + i}, v{f + i}, v{inv}")
+            A(f"  v_rndne_f32 v{f + i}, v{f + i}")
+            A(f"  v_cvt_i32_f32 v{f + i}, v{f + i}")
+            A(f"  v_med3_i32 v{f + i}, v{f + i}, -8, 7")
+        A(f"  v_and_b32 v{code}, 15, v{f}")
+        for i in range(1, 8):
+            A(f"  v_and_b32 v{f + i}, 15, v{f + i}")
+            A(f"  v_lshl_or_b32 v{code}, v{f + i}, {4 * i}, v{code}")
+
+    def dequant4(code, sf, f):
+        """INT4 codes v[code] + the f32 scale v[sf] → 8 f32 v[f..] (exact)."""
+        for i in range(8):
+            A(f"  v_bfe_i32 v{f + i}, v{code}, {4 * i}, 4")
+            A(f"  v_cvt_f32_i32 v{f + i}, v{f + i}")
+            A(f"  v_mul_f32 v{f + i}, v{f + i}, v{sf}")
+
+    def scale_pack4(sv, t):
+        """The tile's 16 token bf16 scales (packed in v[sv] of lanes 0..15) → v[t] of lanes 0..7 (tokens 2k, 2k + 1
+        per dword); t: 3 temps."""
+        A(f"  v_lshlrev_b32 v{t + 2}, 3, v1")  # lane 2 k, as a byte address
+        A(f"  ds_bpermute_b32 v{t}, v{t + 2}, v{sv}")
+        A(f"  ds_bpermute_b32 v{t + 1}, v{t + 2}, v{sv} offset:4")  # lane 2 k + 1
+        A("  s_waitcnt lgkmcnt(0)")
+        A(f"  v_and_b32 v{t}, 0xffff, v{t}")
+        A(f"  v_lshl_or_b32 v{t}, v{t + 1}, 16, v{t}")
+
     def chunk_off(sreg, src, tile_sreg, scale=False):
         """s[sreg] = byte offset of chunk (src, CTA s27, tile) in a land buffer (scale=True: its 16 B scale row)."""
         A(f"  s_mul_i32 s{sreg}, s27, {MAXJ}")
@@ -211,7 +270,23 @@ def source(
         own, done = ctx["label"]("own"), ctx["label"]("epid")
         A(f"  s_cmp_eq_u32 s26, {R}")
         A(f"  s_cbranch_scc1 {own}")
-        if not fp8:
+        if rs_i4:
+            F = SUM  # 8 f32 (D is dead)
+            unpack(B, F)
+            # codes → B; bf16 scale E + 5; f32 scale E + 6
+            quant4(F, B, E + 5, E + 6, E + 7, nop)
+            A(f"  v_lshrrev_b32 v{E + 4}, 2, v{ctx['V_T']}")
+            A(f"  v_add_u32 v{E + 4}, s40, v{E + 4}")  # + 4 l
+            A(f"  global_store_dword v{E + 4}, v{B}, s[{TGT}:{TGT + 1}] sc1")
+            scale_pack4(E + 5, F)
+            A(f"  s_add_u32 s41, s40, {I4_SC}")
+            A("  s_mov_b64 s[46:47], exec")
+            A("  s_mov_b64 exec, 0xff")
+            A(f"  v_lshlrev_b32 v{F + 3}, 2, v1")
+            A(f"  v_add_u32 v{F + 3}, s41, v{F + 3}")
+            A(f"  global_store_dword v{F + 3}, v{F}, s[{TGT}:{TGT + 1}] sc1")
+            A("  s_mov_b64 exec, s[46:47]")
+        elif not fp8:
             A(
                 f"  global_store_dwordx4 v{E + 4}, v[{B}:{B + 3}], s[{TGT}:{TGT + 1}] sc1"
             )
@@ -234,7 +309,13 @@ def source(
             A("  s_mov_b64 exec, s[46:47]")
         A(f"  s_branch {done}")
         A(f"{own}:")
-        if not fp8:
+        # own tile exact (two stores: the same vm count as the push + scale store)
+        if rs_i4:
+            A(f"  global_store_dwordx2 v{E + 4}, v[{B}:{B + 1}], s[{TGT}:{TGT + 1}]")
+            A(
+                f"  global_store_dwordx2 v{E + 4}, v[{B + 2}:{B + 3}], s[{TGT}:{TGT + 1}] offset:8"
+            )
+        elif not fp8:
             A(f"  global_store_dwordx4 v{E + 4}, v[{B}:{B + 3}], s[{TGT}:{TGT + 1}]")
         else:
             A(f"  global_store_dwordx2 v{E + 4}, v[{B}:{B + 1}], s[{TGT}:{TGT + 1}]")
@@ -248,7 +329,7 @@ def source(
     c += c_hdr
     A(f"  s_load_dwordx16 s[{LAND}:{LAND2 + 7}], s[0:1], {KA.off['land0']:#x}")
     A(f"  s_load_dwordx8 s[{FLAGS}:{FLAGS + 7}], s[0:1], {KA.off['flags0']:#x}")
-    P = dict(epi_fn=epi, epi_vm=2 if fp8 else 1, after_map=after_map)
+    P = dict(epi_fn=epi, epi_vm=2 if (fp8 or rs_i4) else 1, after_map=after_map)
     r = gemv8._emit(c, CFG, "k", frozenset(), False, P)
     V0 = 48  # tail VGPRs (gemv8's x ring is free now)
     assert r["vgprs"] >= V0 + 120, r["vgprs"]
@@ -323,7 +404,7 @@ def source(
         A(f"  s_mul_i32 s43, s27, {MAXJ}")
         A("  s_add_u32 s40, s40, s43")
         A("  s_add_u32 s40, s40, s45")  # chunk index
-        if not fp8:
+        if not ag_f8:
             A("  s_lshl_b32 s43, s40, 10")
             A(f"  v_add_u32 v{r}, s43, v4")
             A(f"  global_load_dwordx4 v[{r}:{r + 3}], v{r}, {pair(LAND2, R)} sc1")
@@ -343,7 +424,7 @@ def source(
 
     def nstore(u):
         r = RX + 4 * u
-        if fp8:
+        if ag_f8:
             dequant(r, r + 2, T, T + 8)
             pack(T, r)
         out_store(r, "s45", ctx, T + 9)
@@ -369,7 +450,14 @@ def source(
         for k, s_ in enumerate(peers):
             r = base + 4 + 4 * k
             chunk_off(40, s_, "s45")
-            if not fp8:
+            if rs_i4:
+                A(f"  v_lshrrev_b32 v{r + 2}, 2, v4")
+                A(f"  v_add_u32 v{r + 2}, s40, v{r + 2}")
+                A(f"  global_load_dword v{r}, v{r + 2}, {pair(LAND, R)} sc1")
+                A(f"  s_add_u32 s40, s40, {I4_SC}")
+                A(f"  v_lshl_add_u32 v{r + 2}, v2, 1, s40")
+                A(f"  global_load_ushort v{r + 1}, v{r + 2}, {pair(LAND, R)} sc1")
+            elif not fp8:
                 A(f"  v_add_u32 v{r}, s40, v4")
                 A(f"  global_load_dwordx4 v[{r}:{r + 3}], v{r}, {pair(LAND, R)} sc1")
             else:
@@ -400,7 +488,10 @@ def source(
                 unpack(base, dst)
             else:
                 src = base + 4 + 4 * peers.index(r)
-                if fp8:
+                if rs_i4:
+                    A(f"  v_lshlrev_b32 v{TT}, 16, v{src + 1}")
+                    dequant4(src, TT, dst)
+                elif fp8:
                     dequant(src, src + 2, dst, TT)
                 else:
                     unpack(src, dst)
@@ -410,7 +501,7 @@ def source(
         A(f"  s_mul_i32 s40, s27, {MAXJ}")
         A(f"  s_add_u32 s40, s40, {R * NCTA * MAXJ}")
         A("  s_add_u32 s40, s40, s45")  # chunk (R, b, j)
-        if not fp8:
+        if not ag_f8:
             pack(S8, QO)
             A("  s_lshl_b32 s43, s40, 10")
             A(f"  v_add_u32 v{TT}, s43, v4")

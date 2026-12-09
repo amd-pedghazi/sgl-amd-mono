@@ -32,6 +32,12 @@ hops][4 sources][NC CTAs][4 waves] dwords, ctr [NC·4], err [NC·4]. Seq per
 (CTA, wave) as in ar2 / wob_ar; every rank launches the same grids, so a
 CTA's counters move together on every rank even though the grid follows M.
 Each wait has the guard's deadline and fail-stop (asm/guard.py; kernarg guard).
+
+Wire "i4f8" = the fp8 wire with symmetric INT4 codes on the reduce-scatter hop (8 nibbles =
+one dword per lane granule, 4 B at 4·x) and one bf16 scale per lane quad (32 elements; amax
+/ 7, RNE to bf16, codes = round(x / scale) in [-8, 7]) at SCALE_OFF + 2·(x / 4); the owner
+sums its own exact granule and the 3 dequantised ones in fp32 in rank order, quantises the
+sum once to fp8 for the all-gather hop and every rank writes bf16(dequant).
 """
 
 from sgl_amd_mono.deepseek_v41.asm.guard import SITES, WaitGuard
@@ -77,11 +83,15 @@ def source(
     receive. y_bf16: y bf16 [M·6, 5120] (moe_down1 y_bf16), one dwordx4 per pick, widened to f32
     and summed in the same order (moe_combine's y_bf16). halt=False (tests only): a failed wait ends
     its wave instead of stopping the launch."""
-    assert wire in ("bf16", "fp8") and 0 <= R < 4
+    assert wire in ("bf16", "fp8", "i4f8") and 0 <= R < 4
     name = name or f"comb_ar_{wire}_r{R}" + ("_yb" if y_bf16 else "") + (
         f"_stop{stop}" if stop < 99 else ""
     ) + ("" if halt else "_nohalt")
     yb = 2 if y_bf16 else 4
+    # i4f8: the reduce-scatter hop (3 of the 4 partials) in INT4, the all-gather hop (the
+    # fp32 sum, quantised once) in fp8: rs_i4 / ag_f8 select the codec per hop; the landing buffers are separate
+    rs_i4 = wire == "i4f8"
+    ag_f8 = wire in ("fp8", "i4f8")
     f8 = wire == "fp8"
     peers = [d for d in range(4) if d != R]
     vA, vC, vS, vF = (
@@ -90,6 +100,7 @@ def source(
         4,
         5,
     )  # 16 x, 8 x, x / 4, 16 f (flat byte offset in part / out)
+    vC4, vS2 = 6, 7  # INT4 hop: 4 x (codes), 2 (x / 4) (bf16 scale of the quad)
     I, Y, AD, B = 8, 16, 64, 68  # noqa: E741 ids 6, y 6 × 8, add 4, own granule (packed bf16) 4
     F, T = 72, 80  # 8 f32, temps 12
     L = 92  # received: 3 × 4
@@ -187,6 +198,64 @@ def source(
         A(f"  global_store_dword v{a}, v{t}, {base_pair} sc1")
         A("  s_mov_b64 exec, s[8:9]")
 
+    def quant4(f, code, scale, sf):
+        """8 f32 v[f..] (clobbered) → INT4 codes (8 nibbles) in v[code], the quad's bf16 scale (packed, lo = hi)
+        in v[scale] and its f32 value in v[sf]; amax over the lane quad as quant()."""
+        a, inv = T + 8, T + 9
+        A(f"  v_max_f32 v{a}, |v{f}|, |v{f + 1}|")
+        for i in range(2, 8):
+            A(f"  v_max_f32 v{a}, v{a}, |v{f + i}|")
+        nop(2)
+        A(
+            f"  v_max_f32_dpp v{a}, v{a}, v{a} quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf"
+        )
+        nop(2)
+        A(
+            f"  v_max_f32_dpp v{a}, v{a}, v{a} quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf"
+        )
+        A(f"  v_max_f32 v{a}, 0x00800000, v{a}")
+        A(f"  v_mul_f32 v{sf}, 0x3e124925, v{a}")  # amax / 7
+        A(f"  v_cvt_pk_bf16_f32 v{scale}, v{sf}, v{sf}")  # bf16 RNE scale
+        A(f"  v_lshlrev_b32 v{sf}, 16, v{scale}")  # its f32 value
+        A(f"  v_rcp_f32 v{inv}, v{sf}")
+        A("  s_nop 0")
+        for i in range(8):
+            A(f"  v_mul_f32 v{f + i}, v{f + i}, v{inv}")
+            A(f"  v_rndne_f32 v{f + i}, v{f + i}")
+            A(f"  v_cvt_i32_f32 v{f + i}, v{f + i}")
+            A(f"  v_med3_i32 v{f + i}, v{f + i}, -8, 7")
+        A(f"  v_and_b32 v{code}, 15, v{f}")
+        for i in range(1, 8):
+            A(f"  v_and_b32 v{f + i}, 15, v{f + i}")
+            A(f"  v_lshl_or_b32 v{code}, v{f + i}, {4 * i}, v{code}")
+
+    def dequant4(code, sf, f):
+        """INT4 codes v[code] + the f32 scale v[sf] → 8 f32 v[f..] (exact)."""
+        for i in range(8):
+            A(f"  v_bfe_i32 v{f + i}, v{code}, {4 * i}, 4")
+            A(f"  v_cvt_f32_i32 v{f + i}, v{f + i}")
+            A(f"  v_mul_f32 v{f + i}, v{f + i}, v{sf}")
+
+    def scale_store4(sv, base_pair):
+        """The wave's 16 quad bf16 scales (packed in v[sv] of lanes 4b) → 8 dwords from lanes 0..7 at
+        SCALE_OFF-relative byte 32 c + 4 k (dword k = quads 2k, 2k + 1); exec ends as the valid mask s[8:9]."""
+        a, t = T, T + 1
+        A("  s_mov_b64 exec, -1")
+        A(f"  v_lshlrev_b32 v{a}, 5, v1")  # lane 8 k, as a byte address
+        A(f"  ds_bpermute_b32 v{t}, v{a}, v{sv}")
+        A(f"  ds_bpermute_b32 v{t + 1}, v{a}, v{sv} offset:16")  # lane 8 k + 4
+        A("  s_lshl_b32 s14, s2, 6")
+        A(f"  v_mad_u32_u24 v{a}, 8, v1, s14")  # granule of lane 8 k
+        A(f"  v_cmp_gt_u32 vcc, s7, v{a}")
+        A("  s_and_b64 exec, vcc, 0xff")
+        A("  s_waitcnt lgkmcnt(0)")
+        A(f"  v_and_b32 v{t}, 0xffff, v{t}")
+        A(f"  v_lshl_or_b32 v{t}, v{t + 1}, 16, v{t}")
+        A("  s_lshl_b32 s14, s2, 5")  # 32 c
+        A(f"  v_lshl_add_u32 v{a}, v1, 2, s14")  # lanes 0..7: 32 c + 4 k
+        A(f"  global_store_dword v{a}, v{t}, {base_pair} sc1")
+        A("  s_mov_b64 exec, s[8:9]")
+
     def poll(offs, tag):
         """Wait until the dwords at flags[R] + the SGPR offsets all equal seq (sc1 polls)."""
         A("  s_mov_b64 exec, 1")
@@ -231,6 +300,9 @@ def source(
     A(f"  v_add_u32 v{vF}, s15, v{vA}")  # flat granule f
     A(f"  v_lshlrev_b32 v{vC}, 3, v{vA}")
     A(f"  v_lshrrev_b32 v{vS}, 2, v{vA}")
+    if rs_i4:
+        A(f"  v_lshlrev_b32 v{vC4}, 2, v{vA}")
+        A(f"  v_lshlrev_b32 v{vS2}, 1, v{vS}")
     A(f"  v_lshlrev_b32 v{vA}, 4, v{vA}")
     A("  s_lshl_b32 s16, s2, 2")
     A("  s_add_u32 s16, s16, s74")
@@ -312,7 +384,14 @@ def source(
         A(f"  s_cselect_b64 s[72:73], {pair(FLAGS, d)}, s[72:73]")
     A(f"  s_add_u32 s70, s70, {R * QMAX}")
     A("  s_addc_u32 s71, s71, 0")
-    if not f8:
+    if rs_i4:
+        unpack(B, F)
+        quant4(F, QC, QC + 1, QC + 2)
+        A(f"  global_store_dword v{vC4}, v{QC}, s[70:71] sc1")
+        A(f"  s_add_u32 s70, s70, {SCALE_OFF}")
+        A("  s_addc_u32 s71, s71, 0")
+        scale_store4(QC + 1, "s[70:71]")
+    elif not f8:
         A(f"  global_store_dwordx4 v{vA}, v[{B}:{B + 3}], s[70:71] sc1")
     else:
         unpack(B, F)
@@ -333,7 +412,7 @@ def source(
     A(f"  s_mul_i32 s17, s74, {QMAX}")  # land2[R] slot w
     A(f"  s_add_u32 s70, s{LAND2 + 2 * R}, s17")
     A(f"  s_addc_u32 s71, s{LAND2 + 2 * R + 1}, 0")
-    if not f8:
+    if not ag_f8:
         A(f"  global_load_dwordx4 v[{L}:{L + 3}], v{vA}, s[70:71] sc1")
     else:
         A(f"  global_load_dwordx2 v[{L}:{L + 1}], v{vC}, s[70:71] sc1")
@@ -341,7 +420,7 @@ def source(
         A("  s_addc_u32 s71, s71, 0")
         A(f"  global_load_ubyte v{L + 2}, v{vS}, s[70:71] sc1")
     A("  s_waitcnt vmcnt(0)")
-    if f8:
+    if ag_f8:
         dequant(L, L + 2, F)
         pack(F, L)
     A(f"  global_store_dwordx4 v{vF}, v[{L}:{L + 3}], s[44:45]")
@@ -358,7 +437,12 @@ def source(
         A(f"  s_add_u32 s70, s{LAND + 2 * R}, {s_ * QMAX}")
         A(f"  s_addc_u32 s71, s{LAND + 2 * R + 1}, 0")
         r = L + 4 * k
-        if not f8:
+        if rs_i4:
+            A(f"  global_load_dword v{r}, v{vC4}, s[70:71] sc1")
+            A(f"  s_add_u32 s70, s70, {SCALE_OFF}")
+            A("  s_addc_u32 s71, s71, 0")
+            A(f"  global_load_ushort v{r + 1}, v{vS2}, s[70:71] sc1")
+        elif not f8:
             A(f"  global_load_dwordx4 v[{r}:{r + 3}], v{vA}, s[70:71] sc1")
         else:
             A(f"  global_load_dwordx2 v[{r}:{r + 1}], v{vC}, s[70:71] sc1")
@@ -372,6 +456,10 @@ def source(
         dst = SM if r == 0 else F
         if r == R:
             unpack(B, dst)
+        elif rs_i4:
+            src = L + 4 * peers.index(r)
+            A(f"  v_lshlrev_b32 v{src + 2}, 16, v{src + 1}")
+            dequant4(src, src + 2, dst)
         elif f8:
             dequant(L + 4 * peers.index(r), L + 4 * peers.index(r) + 2, dst)
         else:
@@ -379,7 +467,7 @@ def source(
         if r:
             for e in range(8):
                 A(f"  v_add_f32 v{SM + e}, v{SM + e}, v{F + e}")
-    if f8:
+    if ag_f8:
         quant(SM, QC, QC + 2)
         dequant(QC, QC + 2, F)
         pack(F, B)
@@ -388,11 +476,11 @@ def source(
     for d in peers:  # land2[d] slot R
         A(f"  s_add_u32 s70, s{LAND2 + 2 * d}, {R * QMAX}")
         A(f"  s_addc_u32 s71, s{LAND2 + 2 * d + 1}, 0")
-        if not f8:
+        if not ag_f8:
             A(f"  global_store_dwordx4 v{vA}, v[{B}:{B + 3}], s[70:71] sc1")
         else:
             A(f"  global_store_dwordx2 v{vC}, v[{QC}:{QC + 1}], s[70:71] sc1")
-    if f8:
+    if ag_f8:
         for d in peers:
             A(f"  s_add_u32 s70, s{LAND2 + 2 * d}, {R * QMAX + SCALE_OFF}")
             A(f"  s_addc_u32 s71, s{LAND2 + 2 * d + 1}, 0")
