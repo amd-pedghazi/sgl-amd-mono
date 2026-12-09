@@ -31,6 +31,13 @@ indexes the recurrent state with, and that number is a row of SGLang's scratch,
 not of this buffer. The buffer is expanded to a zero slot stride so every such
 number folds onto its single row. That is what makes one request work and what
 makes two impossible, so ``covered()`` refuses a batch above one.
+
+**Two ways to hand the recurrence back.** Without ReplaySSM, K1 writes the state
+after each token into ``intermediate_ssm`` and SGLang commits the accepted one.
+With ``--enable-linear-replayssm-spec`` there is no such scratch: K1 reads the
+committed state, writes none, and stores each token's raw k / v, log-decay gate
+and beta into the request's ring, which SGLang's commit replays. Either way the
+state is in ``--mamba-ssm-dtype``, fp32 or bf16.
 """
 
 from __future__ import annotations
@@ -109,6 +116,21 @@ def _say(message: str) -> None:
         logger.info("Kimi-K3 K1: %s", message)
 
 
+# The line a weight format's engagement logs, built once a format: in eager
+# verify every covered layer reaches it on every step.
+_engaged: dict[int, str] = {}
+
+
+def _engaged_line(fmt: int) -> str:
+    line = _engaged.get(fmt)
+    if line is None:
+        from sgl_amd_mono.kimi_k3.gfx950.stages import wfmt
+
+        name = {wfmt.BF16: "bf16", wfmt.BF16_TILED: "bf16 tiled"}.get(fmt, "fp8")
+        line = _engaged[fmt] = f"engaged on a decode step ({name} in_proj)"
+    return line
+
+
 # The SGLang names this launch reads, by file under the sglang package;
 # test/unit/test_contract.py pins them.
 SGLANG_READS = {
@@ -136,8 +158,15 @@ SGLANG_READS = {
         "replayssm_rawk",
         "replayssm_g",
         "replayssm_beta",
+        # the request-scoped ring, which prepare() declines
+        "replayssm_request_ring",
     ),
     "srt/runtime_context.py": ("get_exec",),
+    # the server configuration K1's state handling rules out
+    "srt/arg_groups/fields/exec_.py": ("enable_linear_replayssm_spec",),
+    # the KDA state dtype SGLang allocates: SGLANG_MAMBA_SSM_DTYPE, which
+    # --mamba-ssm-dtype sets, else the config, else float32
+    "srt/configs/mamba_utils.py": ("mamba2_state_dtype", "temporal"),
     "srt/layers/attention/mamba/mamba2_metadata.py": ("mamba_cache_indices",),
     # the kernel writes the bank row; this is the count that goes with it
     "srt/layers/attn_residual.py": ("_count_write", "num_valid_blocks"),
@@ -145,6 +174,10 @@ SGLANG_READS = {
     "srt/models/kimi_k3.py": (
         "use_full_rank_gate",
         "_qkvgbfa_layer",
+        "fused_qkvg_proj",
+        "f_a_proj",
+        "b_proj",
+        "_bfa_f_b_w",
         "qkv_conv1d",
         "f_b_proj",
         "A_log",
@@ -168,6 +201,12 @@ class K1Layer(msgspec.Struct):
     on_w: Any  # o_norm's weight as the kernel reads it, cast once
     conv: Any  # a row of K1Batch.conv, not an allocation of its own
     mamba_idx: int  # this layer's index into the KDA state pools
+    # the in-projection's storage, its FP8 scale (None for bf16) and f_b, as
+    # _in_proj_operands found them
+    w_in: Any = None
+    w_ins: Any = None
+    w_in_fab: Any = None
+    w_fb: Any = None
 
 
 class K1Batch(msgspec.Struct):
@@ -196,34 +235,261 @@ def _is_kda_layer(layer) -> bool:
     return hasattr(layer.self_attn, "qkv_conv1d")
 
 
-def _unsupported_reasons(layer) -> list[str]:
-    """Why K1 cannot take this layer, fail-loud at build rather than per step."""
-    attn = layer.self_attn
+# (the KDA state SGLang allocates is bf16, the reasons the configuration rules
+# K1 out for every KDA layer at once).
+def _state_config():
+    from sglang.srt.configs.mamba_utils import mamba2_state_dtype
+
+    # Kimi-K3's config sets no mamba_ssm_dtype, so SGLang resolves it from the env.
+    dtype = mamba2_state_dtype(None).temporal
     reasons = []
-    # w_in is the merged [q,k,v,g | f_a | b | pad] buffer. Without the merge
-    # there is no single tensor in K1's in-projection layout, and the pieces
-    # carry their own quantization scales that a row-cat would drop.
-    #
-    # A quantized checkpoint is not a reason on its own. SGLang takes the merge
-    # whenever a monokernel backend is selected, and Kimi-K3's checkpoint
-    # quantizes only its experts. What is left is the gate, the environment
-    # variable, and attention weights the merge may not concatenate.
-    if not getattr(attn, "use_full_rank_gate", False):
+    if dtype not in (torch.float32, torch.bfloat16):
         reasons.append(
+            f"the recurrent state is {dtype} (--mamba-ssm-dtype); K1 takes "
+            "float32 or bfloat16"
+        )
+    return dtype == torch.bfloat16, reasons
+
+
+# Validate f_b without allocating; returns (bf16_tensor, None) or (None, fp8_tuple).
+def _resolve_f_b(attn):
+    from sgl_amd_mono.kimi_k3.gfx950.attention import kda
+    from sgl_amd_mono.kimi_k3.spec import _quark_fp8_storage
+
+    fb_mod = getattr(attn, "f_b_proj", None)
+    if getattr(fb_mod, "bias", None) is not None:
+        raise ValueError("f_b_proj has a bias, which the launch does not add")
+    w_fb = getattr(attn, "_bfa_f_b_w", None)
+    if (
+        isinstance(w_fb, torch.Tensor)
+        and w_fb.dtype == torch.bfloat16
+        and tuple(w_fb.shape) == (kda.PROJ, kda.HD)
+        and w_fb.is_contiguous()
+    ):
+        return w_fb, None
+    w = getattr(fb_mod, "weight", None)
+    if not isinstance(w, torch.Tensor):  # e.g. a qweight-only (GPTQ / AWQ) projection
+        raise ValueError("f_b_proj has no weight tensor the launch can read")
+    if w.dtype == torch.bfloat16:
+        if tuple(w.shape) != (kda.PROJ, kda.HD) or not w.is_contiguous():
+            raise ValueError(f"f_b is not a contiguous bf16 [{kda.PROJ}, {kda.HD}]")
+        return w, None
+    if w.dtype != torch.float8_e4m3fn:
+        raise ValueError(f"f_b is {w.dtype}, not bf16 or Quark FP8 E4M3")
+    shuffled, storage, scale = _quark_fp8_storage(linear=fb_mod, name="f_b_proj")
+    if tuple(storage.shape) != (kda.PROJ, kda.HD):
+        raise ValueError(
+            f"FP8 f_b is {tuple(storage.shape)}, not [{kda.PROJ}, {kda.HD}]"
+        )
+    return None, (shuffled, storage, scale)
+
+
+# Return f_b as contiguous bf16 [PROJ, HD], dequantizing Quark FP8 once if needed.
+def _f_b_bf16(attn):
+    from sgl_amd_mono.kimi_k3.gfx950.stages import wfmt
+
+    w_bf16, fp8 = _resolve_f_b(attn)
+    if w_bf16 is not None:
+        return w_bf16
+    shuffled, storage, scale = fp8
+    raw = wfmt.unshuffle_fp8(storage) if shuffled else storage
+    return (raw.float() * scale[:, None]).to(torch.bfloat16).contiguous()
+
+
+def _validate_in_proj_operands(attn) -> None:
+    """Validate KDA in_proj and f_b weights without allocating packed copies."""
+    from sgl_amd_mono.kimi_k3.gfx950.attention import kda
+    from sgl_amd_mono.kimi_k3.spec import _quark_fp8_storage
+
+    if not attn.use_full_rank_gate:
+        raise ValueError(
             "the KDA gate is not full-rank, so there is no wide projection to "
             "extend (linear_attn_config.use_full_rank_gate)"
         )
-    elif getattr(attn, "_qkvgbfa_layer", None) is None:
-        reasons.append(
-            "the KDA in-projection is not merged "
-            "(SGLANG_ROCM_K3_FUSE_KDA_INPROJ=0, or attention weights this "
-            "merge may not concatenate)"
+    _resolve_f_b(attn)
+    if getattr(attn, "_qkvgbfa_in_qkvg_proj", False):
+        _, w_in, _ = _quark_fp8_storage(
+            linear=attn.fused_qkvg_proj, name="KDA in-projection"
         )
+        if w_in.shape[0] < kda.NPROJ or w_in.shape[1] != HIDDEN:
+            raise ValueError(
+                f"the FP8 KDA in-projection is {tuple(w_in.shape)}, not "
+                f"[>= {kda.NPROJ}, {HIDDEN}]"
+            )
+        return
+    merged = attn._qkvgbfa_layer
+    if merged is not None:
+        if getattr(merged, "bias", None) is not None:
+            raise ValueError(
+                "the merged KDA in-projection has a bias, which the launch does not add"
+            )
+        w_in = merged.weight
+        if not (
+            w_in.dtype == torch.bfloat16
+            and tuple(w_in.shape) == (kda.NPROJ, HIDDEN)
+            and w_in.is_contiguous()
+        ):
+            raise ValueError(
+                f"the merged KDA in-projection is {w_in.dtype} {tuple(w_in.shape)}, "
+                f"not a contiguous bf16 [{kda.NPROJ}, {HIDDEN}]"
+            )
+        return
+    qkvg = getattr(attn, "fused_qkvg_proj", None)
+    w_qkvg = getattr(qkvg, "weight", None)  # a qweight-only projection has none
+    if w_qkvg is not None and w_qkvg.dtype == torch.float8_e4m3fn:
+        fa, bp = attn.f_a_proj, attn.b_proj
+        _, w_q, _ = _quark_fp8_storage(linear=qkvg, name="KDA fused_qkvg_proj")
+        _, w_f, _ = _quark_fp8_storage(linear=fa, name="KDA f_a_proj")
+        if tuple(w_q.shape) != (kda.FA_0, HIDDEN):
+            raise ValueError(
+                f"the FP8 fused_qkvg_proj is {tuple(w_q.shape)}, not [{kda.FA_0}, {HIDDEN}]"
+            )
+        if tuple(w_f.shape) != (kda.HD, HIDDEN):
+            raise ValueError(
+                f"the FP8 f_a_proj is {tuple(w_f.shape)}, not [{kda.HD}, {HIDDEN}]"
+            )
+        if not isinstance(getattr(bp, "weight", None), torch.Tensor):
+            raise ValueError("the KDA b_proj has no weight tensor the launch can read")
+        if getattr(bp, "bias", None) is not None:
+            raise ValueError("the KDA b_proj has a bias, which the launch does not add")
+        if bp.weight.dtype == torch.bfloat16:
+            if bp.weight.shape not in ((HIDDEN, kda.NH), (kda.NH, HIDDEN)):
+                raise ValueError(
+                    f"the bf16 b_proj is {tuple(bp.weight.shape)}, not [{kda.NH}, {HIDDEN}]"
+                )
+        else:
+            _, w_b, _ = _quark_fp8_storage(linear=bp, name="KDA b_proj")
+            if tuple(w_b.shape) != (kda.NH, HIDDEN):
+                raise ValueError(
+                    f"the FP8 b_proj is {tuple(w_b.shape)}, not [{kda.NH}, {HIDDEN}]"
+                )
+        return
+    raise ValueError(
+        "the KDA in-projection is not merged "
+        "(SGLANG_OPT_HIP_K3_FUSE_KDA_INPROJ=0 / "
+        "SGLANG_ROCM_K3_FUSE_KDA_INPROJ=0, or attention weights this "
+        "merge may not concatenate)"
+    )
+
+
+def _in_proj_operands(attn):
+    """Return ``(kda.W_* format, storage, row_scale | None, fp8_tail | None, f_b)``.
+
+    Accepts merged bf16 (``_qkvgbfa_layer``), merged Quark FP8
+    (``_qkvgbfa_in_qkvg_proj``), or split Quark FP8 (``fused_qkvg_proj`` in
+    place + 144-row packed ``[f_a | b | 4 zero rows]`` tail; bf16 ``b_proj`` is
+    re-quantized per row). Cached per attention module."""
+    cached = getattr(attn, "_sgl_amd_mono_k1_ops", None)
+    if cached is not None:
+        return cached
+
+    from sgl_amd_mono.kimi_k3.gfx950.attention import kda
+    from sgl_amd_mono.kimi_k3.gfx950.stages import wfmt
+    from sgl_amd_mono.kimi_k3.spec import _quark_fp8_storage
+
+    _validate_in_proj_operands(attn)
+    w_fb = _f_b_bf16(attn)
+    if getattr(attn, "_qkvgbfa_in_qkvg_proj", False):
+        shuffled, w_in, scale = _quark_fp8_storage(
+            linear=attn.fused_qkvg_proj, name="KDA in-projection"
+        )
+        res = (kda.W_FP8_SHUFFLED if shuffled else kda.W_FP8, w_in, scale, None, w_fb)
+    elif attn._qkvgbfa_layer is not None:
+        res = (kda.W_BF16, attn._qkvgbfa_layer.weight, None, None, w_fb)
+    else:
+        qkvg, fa, bp = attn.fused_qkvg_proj, attn.f_a_proj, attn.b_proj
+        sh_q, w_q, s_q = _quark_fp8_storage(linear=qkvg, name="KDA fused_qkvg_proj")
+        sh_f, w_f, s_f = _quark_fp8_storage(linear=fa, name="KDA f_a_proj")
+        if bp.weight.dtype == torch.bfloat16:
+            b_bf = (
+                bp.weight.t().contiguous()
+                if bp.weight.shape == (HIDDEN, kda.NH)
+                else bp.weight.contiguous()
+            )
+            bf_f = b_bf.float()
+            s_b = (bf_f.abs().amax(dim=1) / 448.0).clamp(min=1e-12).contiguous()
+            b_raw = (
+                (bf_f / s_b[:, None])
+                .clamp(-448.0, 448.0)
+                .to(torch.float8_e4m3fn)
+                .contiguous()
+            )
+        else:
+            sh_b, w_b, s_b = _quark_fp8_storage(linear=bp, name="KDA b_proj")
+            b_raw = wfmt.unshuffle_fp8(w_b) if sh_b else w_b
+        pad_rows = kda.NPROJ - kda.FA_0 - kda.HD - kda.NH
+        b_pad = torch.cat(
+            [
+                b_raw,
+                torch.zeros(pad_rows, HIDDEN, dtype=b_raw.dtype, device=b_raw.device),
+            ],
+            dim=0,
+        ).contiguous()
+        if sh_q:
+            f_part = w_f if sh_f else wfmt.preshuffle_fp8(w_f)
+            b_part = wfmt.preshuffle_fp8(b_pad)
+            fmt = kda.W_FP8_SHUFFLED
+        else:
+            f_part = wfmt.unshuffle_fp8(w_f) if sh_f else w_f
+            b_part = b_pad
+            fmt = kda.W_FP8
+        w_in_fab = torch.cat([f_part, b_part], dim=0).contiguous()
+        scale = torch.cat(
+            [
+                s_q,
+                s_f,
+                s_b,
+                torch.zeros(pad_rows, dtype=torch.float32, device=s_q.device),
+            ],
+            dim=0,
+        ).contiguous()
+        res = (fmt, w_q, scale, w_in_fab, w_fb)
+
+    attn._sgl_amd_mono_k1_ops = res
+    return res
+
+
+def _k1_operands(attn):
+    """``_in_proj_operands`` as K1 reads them: under ``spec.TILED`` a bf16 in_proj
+    as a ``wfmt.BF16_TILED`` copy (cached on the module). A copy, and only
+    here: SGLang's own GEMMs and kimi_k31's wide path read the row-major
+    weight."""
+    ops = _in_proj_operands(attn)
+    from sgl_amd_mono.kimi_k3 import spec
+    from sgl_amd_mono.kimi_k3.gfx950.attention import kda
+    from sgl_amd_mono.kimi_k3.gfx950.stages import wfmt
+
+    if not spec.TILED or ops[0] != kda.W_BF16:
+        return ops
+    tiled = getattr(attn, "_sgl_amd_mono_k1_tiled", None)
+    if tiled is None:
+        tiled = (kda.W_BF16_TILED, wfmt.tile_bf16(ops[1]), *ops[2:])
+        attn._sgl_amd_mono_k1_tiled = tiled
+    return tiled
+
+
+def tiled_copy_bytes(layers) -> int:
+    """Device memory the tiled in_proj copies of ``layers`` hold on this rank."""
+    copies = (
+        getattr(getattr(layer, "self_attn", None), "_sgl_amd_mono_k1_tiled", None)
+        for layer in layers
+    )
+    return sum(c[1].numel() * c[1].element_size() for c in copies if c is not None)
+
+
+# (the in-projection's operands or None, why K1 cannot take this layer):
+# fail-loud at build rather than per step.
+def _unsupported_reasons(attn):
+    operands, reasons = None, []
+    try:
+        operands = _k1_operands(attn)
+    except ValueError as e:
+        reasons.append(str(e))
     conv = getattr(attn, "qkv_conv1d", None)
     if conv is None or conv.weight.dim() != 3 or conv.weight.shape[1] != 1:
         shape = None if conv is None else tuple(conv.weight.shape)
         reasons.append(f"the KDA conv weight is {shape}, not [channels, 1, width]")
-    return reasons
+    return operands, reasons
 
 
 def _ring_mode() -> bool:
@@ -242,13 +508,16 @@ def build(layer, i: int, rows: int) -> Optional[K1Layer]:
 
     if not _is_kda_layer(layer):
         return None  # a full-attention layer, not a refusal
-    reasons = _unsupported_reasons(layer)
+    attn = layer.self_attn
+    state_bf16, reasons = _state_config()
+    operands, layer_reasons = _unsupported_reasons(attn)
+    reasons += layer_reasons
     if reasons:
         # Said once: a KDA layer K1 could not take is a configuration fact the
         # log has to carry, or K1 reads as built and unhelpful.
         _say(f"not built for the KDA layers: {'; '.join(reasons)}")
         return None
-    attn = layer.self_attn
+    wfmt, w_in, w_ins, w_in_fab, w_fb = operands
     return K1Layer(
         i=i,
         key=kda.KdaPreBuild(
@@ -266,8 +535,15 @@ def build(layer, i: int, rows: int) -> Optional[K1Layer]:
             # K1 reads the initial state from the committed pool, so the step
             # stages no copy of it (the ring reads the committed state itself)
             init_committed=not _ring_mode(),
+            wfmt=wfmt,
+            state_bf16=state_bf16,
+            split_fab=w_in_fab is not None,
         ),
         module=layer,
+        w_in=w_in,
+        w_ins=w_ins,
+        w_in_fab=w_in_fab,
+        w_fb=w_fb,
         # The same cast SGLang's own fused KDA decode makes once at load
         # (kimi_k3.py _prepare_fused_decode); a step must not repeat it.
         on_w=attn.o_norm.weight.data.to(torch.bfloat16).contiguous(),
@@ -330,8 +606,10 @@ def _weight_args(packed: K1Layer) -> dict:
         "ares_nw": packed.module.self_attention_res_norm.weight,
         "ares_qk": packed.module.self_attention_res_proj.weight.view(HIDDEN),
         "in_nw": packed.module.input_layernorm.weight,
-        "w_in": attn._qkvgbfa_layer.weight,
-        "w_fb": attn.f_b_proj.weight,
+        "w_in": packed.w_in,
+        "w_in_scale": packed.w_ins,
+        "w_in_fab": packed.w_in_fab,
+        "w_fb": packed.w_fb,
         "conv_w": attn.qkv_conv1d.weight.squeeze(1),
         "a_log": attn.A_log.detach().reshape(-1),
         "dt_bias": attn.dt_bias,
@@ -365,6 +643,7 @@ def warmup(runner, packed: K1Layer, prefix, blocks) -> None:
         f"bank has {blocks.shape[1]}"
     )
     rows, device = packed.key.qlen, runner.device
+    sdt = kda.state_dtype(packed.key)
     ring, slots = None, rows
     if packed.key.ring:
         slots = 1
@@ -384,9 +663,7 @@ def warmup(runner, packed: K1Layer, prefix, blocks) -> None:
         delta=None,
         blocks=blocks,
         **_weight_args(packed),
-        rstate=torch.zeros(
-            slots, kda.NH, kda.HD, kda.HD, dtype=torch.float32, device=device
-        ),
+        rstate=torch.zeros(slots, kda.NH, kda.HD, kda.HD, dtype=sdt, device=device),
         st_idx=(
             torch.zeros(1, rows, dtype=torch.int32, device=device)
             if ring is not None
@@ -397,7 +674,7 @@ def warmup(runner, packed: K1Layer, prefix, blocks) -> None:
         # an init_committed build reads its initial state from these: a stand-in
         # pool slot 0 (a null pointer here faults the warmup at address 0)
         rstate0=(
-            torch.zeros(1, kda.NH, kda.HD, kda.HD, dtype=torch.float32, device=device)
+            torch.zeros(1, kda.NH, kda.HD, kda.HD, dtype=sdt, device=device)
             if packed.key.init_committed
             else None
         ),
@@ -444,6 +721,11 @@ def prepare(batch: Optional[K1Batch], forward_batch) -> Optional[dict]:
     windows = getattr(cache, "intermediate_conv_window", None)
     ring = getattr(cache, "replayssm_rawv", None) is not None and inter_ssm is None
     if (inter_ssm is None and not ring) or not windows:
+        return None
+    if ring and pool.mamba_pool.replayssm_request_ring:
+        # Host-only checkpoints (sgl-project/sglang#44718) index the ring by
+        # request, not by the slot K1 stores at.
+        _say("declined: the ReplaySSM ring is request-scoped")
         return None
     if batch.idx is None:
         # First call, which is an eager warmup forward: the pool indices and
@@ -547,10 +829,14 @@ def _step_shapes_ok(batch: K1Batch, st: dict) -> bool:
     qlen = st["num_draft"]
     key = batch.layers[0].key
     ring = st["ring"]
+    sdt = kda.state_dtype(key)
     if ring is None:
         state_ok = (
-            st["inter_ssm"].dtype == torch.float32 and st["inter_ssm"].shape[2] == qlen,
-            f"intermediate_ssm is {st['inter_ssm'].dtype} {tuple(st['inter_ssm'].shape)}",
+            st["inter_ssm"].dtype == sdt
+            and st["inter_ssm"].shape[2] == qlen
+            and st["committed_ssm"].dtype == sdt,
+            f"intermediate_ssm is {st['inter_ssm'].dtype} {tuple(st['inter_ssm'].shape)}, "
+            f"the committed state {st['committed_ssm'].dtype}; built for {sdt}",
         )
     else:
         rk, rv, rg, rb = ring
@@ -558,9 +844,9 @@ def _step_shapes_ok(batch: K1Batch, st: dict) -> bool:
             rk.dtype == rv.dtype == torch.bfloat16
             and rg.dtype == rb.dtype == torch.float32
             and rk.shape[3] >= qlen
-            and st["committed_ssm"].dtype == torch.float32,
+            and st["committed_ssm"].dtype == sdt,
             f"the ReplaySSM ring is k {rk.dtype} {tuple(rk.shape)}, g {rg.dtype}, "
-            f"state {st['committed_ssm'].dtype}",
+            f"state {st['committed_ssm'].dtype}; built for {sdt}",
         )
     checks = [
         (st["rows"].numel() >= 1 and st["slots"].numel() >= 1, "the step has no state"),
@@ -727,7 +1013,7 @@ def covered(packed: K1Layer, prefix, attn_res, state) -> bool:
         if not ok:
             _say(f"declined: {reason}")
             return False
-    _say("engaged on a decode step")
+    _say(_engaged_line(packed.key.wfmt))
     return True
 
 

@@ -11,6 +11,12 @@ The MoE is compared on the seam output the kernel itself produced, read back
 out of its scratch. A wrong seam then cannot hide behind a MoE that agrees
 with whatever it was given.
 
+``--o-proj`` picks o_proj's format: bf16, or a per-channel FP8 one row-major
+(``fp8``) or in AITER's (16, 16) preshuffle (``fp8-shuffled``), the layout
+SGLang stores a Quark FP8 o_proj in for its GEMM. The FP8 reference multiplies
+the same E4M3 values in fp32 and scales each row; it is scored on the k2_fp8.*
+bounds, which allow the MFMA's different summation order.
+
 Both prefix modes run. A plain layer accumulates into the prefix. A block-write
 layer restarts it at the attention output. The control at the end of the file
 is why that matters. Without it, a kernel that ignored the prefix would match
@@ -44,7 +50,7 @@ from sgl_amd_mono.kimi_k3.spec import NUMERICS
 DEADLINE_S = 30.0
 
 
-def seam_reference(core, w_o, prefix_in, blocks, nvb, w, *, reset):
+def seam_reference(core, w_o, prefix_in, blocks, nvb, w, *, reset, o_scale=None):
     """o_proj, its all-reduce and the MLP attention-residual seam, in torch.
 
     This mirrors AttnResidual's eager path. The sources are the ``nvb`` banked
@@ -54,7 +60,11 @@ def seam_reference(core, w_o, prefix_in, blocks, nvb, w, *, reset):
     """
     import torch.nn.functional as F
 
-    attn = all_reduce_fp32(F.linear(core, w_o)).float()
+    if o_scale is None:
+        partial = F.linear(core, w_o)
+    else:  # an FP8 o_proj: the E4M3 values in fp32, each row's sum scaled
+        partial = (F.linear(core.float(), w_o.float()) * o_scale).to(BF)
+    attn = all_reduce_fp32(partial).float()
     # A block-write layer restarts the prefix at the attention output.
     prefix = (attn if reset else prefix_in.float() + attn).to(BF)
     rows = torch.cat([blocks[:, :nvb, :], prefix.unsqueeze(1)], dim=1)
@@ -70,12 +80,19 @@ def layer_weights(rank, device):
     o_proj is a TP shard, so it is drawn per rank. The attention-residual
     stream and its two norms are replicated, so they have to match on every
     rank."""
+    from sgl_amd_mono.kimi_k3.gfx950.stages import oproj
     from sgl_amd_mono.kimi_k3.gfx950.stages.dims import HIDDEN, PROJ
 
     gc = torch.Generator(device=device).manual_seed(23)
     gr = torch.Generator(device=device).manual_seed(200 + rank)
+    w_o = randn(gr, HIDDEN, PROJ, scale=0.02)
     return {
-        "w_o": randn(gr, HIDDEN, PROJ, scale=0.02),
+        # a bf16 o_proj; main() swaps in an FP8 one for --o-proj fp8*
+        "w_o": w_o,
+        "ofmt": oproj.O_BF16,
+        "w_o_store": w_o,
+        "w_os": None,
+        "o_scale": None,
         "core": randn(gr, ROWS, PROJ, scale=0.3),
         # The bank is allocated for every block of the model, so only its
         # first nvb rows are live: that is the production stride.
@@ -87,6 +104,17 @@ def layer_weights(rank, device):
         "eps": 1e-5,
         "out_eps": 1e-5,
     }
+
+
+# o_proj quantized per row to E4M3 as Quark's per-channel FP8 is ->
+# (the values, their storage in the launch's layout, the fp32 scale a row).
+def fp8_o_proj(w_o, shuffled):
+    from aiter.ops.shuffle import shuffle_weight
+
+    scale = w_o.float().abs().amax(dim=1).clamp(min=1e-12) / 448.0
+    q = (w_o.float() / scale[:, None]).to(torch.float8_e4m3fn)
+    storage = shuffle_weight(q.clone(), (16, 16)) if shuffled else q
+    return q, storage.contiguous(), scale.contiguous()
 
 
 def run(
@@ -103,6 +131,8 @@ def run(
     fold=False,
     tl=None,
     opt=0,
+    probe=False,
+    xp=0,
 ):
     """One layer launch -> (out, the updated prefix, the build key the caller
     reads the seam output back with)."""
@@ -113,9 +143,12 @@ def run(
         out_eps=w["out_eps"],
         reset=reset,
         guint=guint,
+        ofmt=w["ofmt"],
         fold=fold,
         opt=opt,
         timeline=tl is not None,
+        probe=probe,
+        xp=xp,
     )
     # The kernel updates the prefix in place, so hand it a copy and keep the
     # input for the reference. Under ``fold`` it reads the input in place and
@@ -125,7 +158,8 @@ def run(
     k2.k2_launch(
         key,
         core=w["core"],
-        w_o=w["w_o"],
+        w_o=w["w_o_store"],
+        w_os=w["w_os"],
         prefix=prefix,
         blocks=w["blocks"],
         ares_nw=w["ares_nw"],
@@ -157,6 +191,34 @@ def run(
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--replays", type=int, default=50)
+    ap.add_argument("--o-proj", choices=("bf16", "fp8", "fp8-shuffled"), default="bf16")
+    ap.add_argument(
+        "--replay-opt",
+        type=int,
+        default=-1,
+        help="the K2Build.opt of the replayed pair of launches (-1: K2_OPT)",
+    )
+    ap.add_argument(
+        "--opts",
+        default="",
+        help="comma-separated K2Build.opt values for the bit-for-bit checks (parts "
+        "a / b) in place of the built-in list",
+    )
+    ap.add_argument(
+        "--experts",
+        type=int,
+        default=0,
+        help="N >= 16: the router's bias lifts N experts (as time_k2's), so the rows "
+        "share experts: parts a / b / p at another distinct-expert count (the "
+        "references of part r are not lifted)",
+    )
+    ap.add_argument(
+        "--parts",
+        default="rabp",
+        help="the checks to run, a letter each (a run compiles every build it "
+        "launches): r the references and the fold, a / b the OPT bits on the "
+        "accumulate / reset form, p the replays",
+    )
     args = ap.parse_args()
 
     rank, dev, cpu = setup()
@@ -182,11 +244,27 @@ def main():
     epoch[guard.GUARD_DEADLINE] = lo - (1 << 32) if lo >= 1 << 31 else lo
     epoch[guard.GUARD_DEADLINE + 1] = ticks >> 32
     scratch = torch.zeros(k2.scratch_alloc_bytes(), dtype=torch.uint8, device=dev)
+    from sgl_amd_mono.kimi_k3.gfx950.stages import oproj
+
     w = moe_weights(rank, dev, guint=False)
     w.update(layer_weights(rank, dev))
+    if args.o_proj != "bf16":
+        shuffled = args.o_proj == "fp8-shuffled"
+        q, store, scale = fp8_o_proj(w_o=w["w_o"], shuffled=shuffled)
+        w.update(
+            ofmt=oproj.O_FP8_SHUFFLED if shuffled else oproj.O_FP8,
+            w_o=q,
+            w_o_store=store,
+            w_os=scale,
+            o_scale=scale,
+        )
 
     fails, seen, first = [], {}, {}
-    for tag, reset in (("accumulate", False), ("reset", True)):
+    # an FP8 o_proj's prefix and seam are scored on their own bounds (spec.NUMERICS)
+    seam = "k2" if args.o_proj == "bf16" else "k2_fp8"
+    for tag, reset in (
+        (("accumulate", False), ("reset", True)) if "r" in args.parts else ()
+    ):
         epoch[0].add_(1)
         out, prefix, key = run(
             k2, w, scratch, reset=reset, peers=peers, epoch=epoch,
@@ -198,7 +276,14 @@ def main():
         xrow = scratch[off : off + nbytes].view(BF).view(ROWS, HIDDEN).clone()
         out, prefix = out.clone(), prefix.clone()
         ref_prefix, ref_x = seam_reference(
-            w["core"], w["w_o"], w["prefix"], w["blocks"], NVB, w, reset=reset
+            core=w["core"],
+            w_o=w["w_o"],
+            prefix_in=w["prefix"],
+            blocks=w["blocks"],
+            nvb=NVB,
+            w=w,
+            reset=reset,
+            o_scale=w["o_scale"],
         )
         ref_moe = moe_reference(xrow, w, rank)
         gathered = [torch.empty_like(out) for _ in range(TP)]
@@ -206,14 +291,14 @@ def main():
         checks = {
             "finite": bool(torch.isfinite(out).all()),
             "ranks agree": all(torch.equal(gathered[0], g) for g in gathered[1:]),
-            "prefix": cos(prefix, ref_prefix) > NUMERICS.bound("k2.prefix.cosine"),
-            "x": cos(xrow, ref_x) > NUMERICS.bound("k2.x.cosine"),
+            "prefix": cos(prefix, ref_prefix) > NUMERICS.bound(f"{seam}.prefix.cosine"),
+            "x": cos(xrow, ref_x) > NUMERICS.bound(f"{seam}.x.cosine"),
             "out": cos(out, ref_moe) > NUMERICS.bound("k2.out.cosine")
             and rel(out, ref_moe) < NUMERICS.bound("k2.out.rel"),
         }
         if rank == 0:
             print(
-                f"{tag}: prefix cos {cos(prefix, ref_prefix):.6f}  "
+                f"{args.o_proj} {tag}: prefix cos {cos(prefix, ref_prefix):.6f}  "
                 f"x cos {cos(xrow, ref_x):.6f}  "
                 f"out cos {cos(out, ref_moe):.6f} rel {rel(out, ref_moe):.4g}",
                 flush=True,
@@ -225,13 +310,15 @@ def main():
     # Control: the two modes read the input prefix differently, so they must
     # disagree. Without this the two checks above would pass for a kernel that
     # ignored the prefix entirely.
-    if cos(seen["accumulate"], seen["reset"]) >= NUMERICS.bound("k2.x.cosine"):
+    if "r" in args.parts and cos(seen["accumulate"], seen["reset"]) >= NUMERICS.bound("k2.x.cosine"):  # fmt: skip
         fails.append("the two prefix modes agree, so neither check means anything")
 
     # The folded launch (the serving form): the seam reads the stream in place
     # and the reduce writes out + the updated prefix, which must be bit for bit
     # the unfolded launch's torch add. The input must stay untouched.
-    for tag, reset in (("accumulate", False), ("reset", True)):
+    for tag, reset in (
+        (("accumulate", False), ("reset", True)) if "r" in args.parts else ()
+    ):
         before = w["prefix"].clone()
         epoch[0].add_(1)
         plain, plain_prefix, _ = run(
@@ -261,13 +348,27 @@ def main():
     # form: bit for bit. A sentinel word is pushed again only two launches
     # later, so consecutive launches take layers of alternating parity.
     served = dict(fold=True, guint=False)
+    if args.experts:
+        assert "r" not in args.parts and 16 <= args.experts <= w["bias"].numel()
+        lift = torch.arange(args.experts, device=dev) * w["bias"].numel()
+        w["bias"] = w["bias"].clone()
+        w["bias"][lift // args.experts] += 10.0
     bits = [
         k2.OPT_SENT, k2.OPT_PRELOAD, k2.OPT_TAG_X, k2.OPT_SENT_LATR,
         k2.OPT_SENT_FINAL, k2.OPT_SDOWN_FIRST, k2.OPT_RLOG_PARTS, k2.OPT_BATCH,
-        k2.K2_OPT,
+        k2.K2_OPT, k2.K2_OPT & ~k2.OPT_OPROJ_ORDER, k2.K2_OPT & ~k2.OPT_LMSQ_W1,
+        k2.K2_OPT & ~k2.OPT_FAST,
+        k2.K2_OPT & ~k2.OPT_EXPERTS,
+        k2.OPT_O_DEAD, k2.K2_OPT & ~k2.OPT_O_DEAD,
+        k2.OPT_SENT | k2.OPT_SLICE_SPLIT, k2.K2_OPT & ~k2.OPT_SLICE_SPLIT,
+        k2.OPT_DOWN_STREAM, k2.K2_OPT & ~k2.OPT_DOWN_STREAM,
     ]  # fmt: skip
+    if args.opts:
+        bits = [int(x) for x in args.opts.split(",")]
     layer_no = 0
     for tag, reset in (("accumulate", False), ("reset", True)):
+        if ("a", "b")[reset] not in args.parts:
+            continue
         outs = {}
         for opt in [0] + bits:
             epoch[0].add_(1)
@@ -287,64 +388,69 @@ def main():
             if not same:
                 fails.append(f"opt{opt}/{tag}")
 
-    # A graph of two launches (as a step's layers alternate) under every bit,
-    # replayed: each replay bit for bit the eager pair.
-    def pair(opt):
-        o1, _, _ = run(
-            k2, w, scratch, reset=False, peers=peers, epoch=epoch,
-            rank=rank, layer=1, opt=opt, **served,
-        )  # fmt: skip
-        o2, _, _ = run(
-            k2, w, scratch, reset=False, peers=peers, epoch=epoch,
-            rank=rank, layer=2, opt=opt, **served,
-        )  # fmt: skip
-        return o1, o2
+    if "p" in args.parts:
+        # A graph of two launches (as a step's layers alternate) under every bit,
+        # replayed: each replay bit for bit the eager pair.
+        def pair(opt):
+            o1, _, _ = run(
+                k2, w, scratch, reset=False, peers=peers, epoch=epoch,
+                rank=rank, layer=1, opt=opt, **served,
+            )  # fmt: skip
+            o2, _, _ = run(
+                k2, w, scratch, reset=False, peers=peers, epoch=epoch,
+                rank=rank, layer=2, opt=opt, **served,
+            )  # fmt: skip
+            return o1, o2
 
-    epoch[0].add_(1)
-    want = [o.clone() for o in pair(k2.K2_OPT)]
-    torch.cuda.synchronize()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        got = pair(k2.K2_OPT)
-    ok = True
-    for i in range(args.replays):
+        ropt = k2.K2_OPT if args.replay_opt < 0 else args.replay_opt
         epoch[0].add_(1)
-        graph.replay()
-        if i % 10 == 0 or i == args.replays - 1:
+        want = [o.clone() for o in pair(k2.K2_OPT)]
+        torch.cuda.synchronize()
+        if ropt != k2.K2_OPT:
+            pair(ropt)  # compile, outside the capture
             torch.cuda.synchronize()
-            ok = ok and all(torch.equal(g, x) for g, x in zip(got, want))
-    if rank == 0:
-        print(f"opt {k2.K2_OPT}: {args.replays} replays bit for bit: {ok}", flush=True)
-    if not ok:
-        fails.append("opt replay")
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            got = pair(ropt)
+        ok = True
+        for i in range(args.replays):
+            epoch[0].add_(1)
+            graph.replay()
+            if i % 10 == 0 or i == args.replays - 1:
+                torch.cuda.synchronize()
+                ok = ok and all(torch.equal(g, x) for g, x in zip(got, want))
+        if rank == 0:
+            print(f"opt {ropt}: {args.replays} replays bit for bit: {ok}", flush=True)
+        if not ok:
+            fails.append("opt replay")
 
-    # The captured graph replays the launch. A replay must be bit for bit what
-    # the eager launch produced, which is what makes the decode graph safe.
-    epoch[0].add_(1)
-    eager_out, eager_prefix, _ = run(
-        k2, w, scratch, reset=False, peers=peers, epoch=epoch,
-        rank=rank, layer=1, guint=False,
-    )  # fmt: skip
-    torch.cuda.synchronize()
-    eager_out, eager_prefix = eager_out.clone(), eager_prefix.clone()
-
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        graph_out, graph_prefix, _ = run(
+        # The captured graph replays the launch. A replay must be bit for bit what
+        # the eager launch produced, which is what makes the decode graph safe.
+        epoch[0].add_(1)
+        eager_out, eager_prefix, _ = run(
             k2, w, scratch, reset=False, peers=peers, epoch=epoch,
             rank=rank, layer=1, guint=False,
         )  # fmt: skip
-    for i in range(args.replays):
-        epoch[0].add_(1)
-        graph.replay()
-        if i % 10 == 0 or i == args.replays - 1:
-            torch.cuda.synchronize()
-            if not torch.equal(graph_out, eager_out):
-                fails.append(f"replay {i}: the output is not the eager one")
-                break
-    torch.cuda.synchronize()
-    if rank == 0:
-        print(f"{args.replays} replays bit for bit: {not fails}", flush=True)
+        torch.cuda.synchronize()
+        eager_out, eager_prefix = eager_out.clone(), eager_prefix.clone()
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            graph_out, graph_prefix, _ = run(
+                k2, w, scratch, reset=False, peers=peers, epoch=epoch,
+                rank=rank, layer=1, guint=False,
+            )  # fmt: skip
+        for i in range(args.replays):
+            epoch[0].add_(1)
+            graph.replay()
+            if i % 10 == 0 or i == args.replays - 1:
+                torch.cuda.synchronize()
+                if not torch.equal(graph_out, eager_out):
+                    fails.append(f"replay {i}: the output is not the eager one")
+                    break
+        torch.cuda.synchronize()
+        if rank == 0:
+            print(f"{args.replays} replays bit for bit: {not fails}", flush=True)
 
     peers.close()
     finish(fails, dev)

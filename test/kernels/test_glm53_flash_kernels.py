@@ -4,14 +4,19 @@ each launch kind finishes on every rank with no error word and the same output,
 and writes exactly its valid rows' state or cache rows (none of a pad row's); a
 sparse-attention launch on AITER-shuffled FP8 projections equals the row-major one
 bitwise; the router's top-8 equals SGLang's on keys that tie in bf16; and rows past
-2048 tokens attend to their selected pools and then their tail, as SGLang selects; a
+2048 tokens attend to their selected pools and then their tail, as SGLang selects, and
+a row's pool select, split across CTAs past 100K tokens, selects the pools of a one-CTA
+select in its order; a
 graph of several launches of each kind replays the eager step bitwise at every width
 the TP size builds. The dense launch's MLP output is within the spec's bound of an f32
 MLP on its own FFN input, on shuffled and row-major FP8 alike; the launch from the
 step's tokens equals the dense launch on the gathered embedding rows and writes the
 spec's step tables, for steps of fewer rows than the width too; an MTP verify launch
 equals its draft tokens' decode launches bitwise (outputs, KDA verify scratch,
-caches and kpool rings) and keeps the committed KDA state; sparse-attention
+caches and kpool rings) and keeps the committed KDA state; a KDA, dense or
+from-the-tokens decode or verify launch on a bf16 recurrent state equals the f32
+launch on the same values, its written state and verify scratch rounded to bf16;
+sparse-attention
 launches and key selection hold for rows past 65536 pools of a 1M-token context, up
 to 650000 tokens; the tail's logits match a torch tail and an f32 tail, back-to-back
 tails included."""
@@ -73,7 +78,7 @@ class TestMonoGlm53FlashKernels(CustomTestCase):
         self._check("--kind", "ffn", "--rows", "4", "--check-routing")
 
     def test_long_rows_attend_their_tail(self):
-        self._check("--kind", "dsa", "--check-keys")
+        self._check("--kind", "dsa", "--check-keys", "--compare-select")
 
     def test_graph_replays_equal_the_eager_step(self):
         for kind, layers in (("kda", 4), ("dsa", 4), ("dense", 2), ("embed", 1)):
@@ -127,6 +132,22 @@ class TestMonoGlm53FlashKernels(CustomTestCase):
                 if tp > 2 or rows <= 4:
                     self._run(tp, *args, *(["--lens", lens] if lens else []))
 
+    def test_a_bf16_state_launch_matches_the_f32_launch(self):
+        # --mamba-ssm-dtype bfloat16; decode at the widths of either MoE order, and
+        # verify of MTP 3 and 5 (4 and 6 rows a request), whole requests then pads
+        self._check("--kind", "kda", "--check-state-bf16", widths=(2, 4, 8, 16))
+        for rows, verify in ((4, 4), (16, 4), (8, 6), (12, 6)):
+            args = ["--kind", "kda", "--rows", str(rows), "--verify", str(verify)]
+            for tp in (2, 4, 8):
+                if tp > 2 or rows <= 4:
+                    self._run(tp, *args, "--check-state-bf16")
+        # layers 1 and 2 (dense) and layer 0 (from the tokens): decode and MTP 3
+        for kind in ("dense", "embed"):
+            self._check("--kind", kind, "--check-state-bf16", widths=(2, 8))
+            args = ["--kind", kind, "--rows", "4", "--verify", "4"]
+            for tp in (2, 4, 8):
+                self._run(tp, *args, "--check-state-bf16")
+
     def test_rows_past_65536_pools_of_a_1m_context(self):
         # SGLang's pools for a 1M-token context; 262148 tokens complete pool 65536,
         # whose id takes 17 bits; up to 650000 tokens, as agentic traces reach. Past
@@ -137,7 +158,25 @@ class TestMonoGlm53FlashKernels(CustomTestCase):
         for rows, args in (
             (4, ["--launches", "2", "--lens", "262148,650000,65537,0"]),
             (8, ["--launches", "2", "--lens", mixed]),
-            (4, ["--check-keys", "--lens", "331001,262149,650000,100003"]),
+            (
+                4,
+                [
+                    "--check-keys",
+                    "--compare-select",
+                    "--lens",
+                    "331001,262149,650000,100003",
+                ],
+            ),
+            # rows on both sides of ISEL_ONE_POOLS (100K tokens) in one launch
+            (
+                8,
+                [
+                    "--check-keys",
+                    "--compare-select",
+                    "--lens",
+                    "100003,100007,99999,262150,65537,3000,2051,650000",
+                ],
+            ),
         ):
             for tp in (2, 4, 8):
                 if tp > 2 or rows <= 4:

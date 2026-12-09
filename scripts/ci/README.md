@@ -7,14 +7,31 @@ nodes:
   its tests, GSM8K with the monokernels on and off, and speed against the base
   branch.
 - `nightly-amd.yml`, the **nightly**: Sunday to Friday, on main and the newest
-  SGLang ROCm image, the accuracy benchmarks (but the `weekly` ones: AIME26 x4,
-  the costliest, and a model's `weekly_evals`, such as Kimi-K3's MMMU-Pro, ~8 h
-  at one request at a time) and the speed test with the monokernels on, for the models marked
-  `nightly` in `models.py`, held to each model's fixed `baseline`. Saturday's
-  **weekly** run has every benchmark with the monokernels on and off; its off
-  results are the reference the nightly and the PR test read until the next one.
+  SGLang ROCm image, `common` (the unit and common kernel tests) and the models
+  marked `nightly` in `models.py` (DeepSeek-V4.1-Flash, GLM-5.3,
+  Qwen3.8-Flash-Next). The PR test runs those models, so the nightly runs them at
+  the **tests** tier (`nightly_tier`): the pinned sgl-amd-mono check, their unit,
+  kernel and serving tests, and no accuracy benchmark or speed test. Every change
+  to them is measured by the PR test, so between PRs only the SGLang image changes,
+  and these tests catch that the day it does. (A nightly model the PR test does not
+  run would run in full: its accuracy benchmarks but the `weekly` ones and the
+  speed test, monokernels on, held to its fixed `baseline`.) The other models the
+  PR test runs get the image check only weekly. Saturday's
+  **weekly** run has every benchmark with the monokernels on and off, for every
+  model in full, and the models marked `weekly` too: GLM-5.3-Flash and
+  Qwen3.5-397B-A17B (the PR test covers every change to them),
+  Qwen3.8-2.4T-A95B (in full; InferenceX does not benchmark it, so the PR test
+  does not run it), and
+  Kimi-K3.1, Muse-Spark and MiniMax-M3.1-Flash (their unit, kernel and timing
+  tests: none has a checkpoint or launches the CI nodes can serve yet). The
+  deprecated DeepSeek-V4-Pro and Kimi-K3 run only when dispatched with `models`.
+  The weekly run's off results are the reference the nightly and the PR test read until the next one.
   A run of the nightly workflow with `weekly` ticked writes that reference too,
-  from whichever branch it runs, so run it by hand on `main` only.
+  from whichever branch it runs, so run it by hand on `main` only. Run by hand
+  with `models`, it runs those models at `tier` (default full; `tests` is what the
+  nightly runs). A run from a branch other than `main`, `weekly` unticked, waits for
+  the runners, not behind the nightly: it has its own concurrency group, so it never
+  cancels a scheduled nightly waiting to start, nor is cancelled by one.
 
 ## Running it
 
@@ -39,19 +56,77 @@ comment up to date with the report. Each model's logs (servers, benchmarks,
 tests) are in the run's `mono-ci-<model>` artifact. The nightly writes its report
 to the run's summary.
 
+The PR test's GPU jobs share the two runners with the nightly and with each
+other, so a run can wait hours for one. While it waits or runs, its pending
+status says where it stands: `Waiting for a GPU runner: ~N jobs ahead. Will run
+...`, then `3/14 done; running <model>; 9 waiting, ~N jobs ahead`. The plan job
+sets it, and `queue-status.yml` (every 10 minutes, `queue_status.py`) keeps it
+current until the report sets the result. "Ahead" counts the GPU jobs running now
+and those queued by older runs; GitHub does not promise to hand queued jobs out
+oldest first, so it is an estimate.
+
+The same scheduled pass cancels the scheduled nightly run when a GPU job of it has
+waited for a runner more than 12 hours (`NIGHTLY_MAX_QUEUE_HOURS` in
+`queue_status.py`) and none of its GPU jobs is running: the nightly's jobs take
+about 4.5 GPU hours, so it should end the day it starts, and the next one tests a
+newer image. GitHub cancels a whole run, so it waits for a running job to end
+rather than kill it. A nightly dispatched by hand and the weekly run are never
+cancelled this way.
+
 ## What runs
 
-`scope.py` maps a PR's changed files to models (`models.py`):
+### Stages
+
+A PR test runs in stages (`PR_STAGES` in `models.py`); each starts only once the
+one before it passed, so a PR that breaks something fails in minutes instead of
+holding both GPU runners for hours. The report lists a stage an earlier failure
+stopped as not run (⏭️).
+
+| Stage | Where | Runs |
+| --- | --- | --- |
+| `static-checks` | `cpu-tests.yml`, a GitHub-hosted CPU runner | every test under `test/unit` (the SGLang contract, each model's spec logic, the copied-code digests) against the SGLang commit inside the newest ROCm image, the one the GPU stages run on (`image_sglang.py`; `SGLANG_FALLBACK_REF` if Docker Hub cannot be read); a test that also fails on the PR's merge-base, the same way, is the base branch's (`cpu_tests.py`). A test that fails only for want of AITER or a GPU is left to `common-runtime`, which runs it on a GPU node |
+| `common-runtime` | the `test (common, full)` job, a CI node | the unit tests again on a GPU node (the base branch's failures excused the same way) and the common kernel tests |
+| `server-check` | each model's job | the PR's server with the monokernels on: startup, its routing lines, 8 requests; then the model's serving tests that check routing and KL against prefill (`SERVER_CHECK_SELECT`) |
+| `serving-tests` | same | the model's other serving tests: MTP verify, per-layer numerics, passkey, GSM8K 200, the fault stop |
+| `kernel-tests` | same | the model's kernel tests at the PR's widths, and its kernel timing scripts |
+| `accuracy-and-perf` | same | the base branch's timing scripts and speed test, then GSM8K on and off (GPQA too with `run-ci-extra`) and the PR's speed test; each speed test runs after an untimed pass of the same load and a radix-cache flush (`/flush_cache`) |
+
+`static-checks` runs on every push to a PR, with no label: `cpu-tests.yml`
+triggers on `pull_request` (no secret, a read-only token), and the AMD PR test's
+`static-checks` job waits for that run's verdict on the PR's head. A first-time
+contributor's run waits for a maintainer's approval in the Actions tab, and so does
+the PR test. A model's stages stop at the first that fails; the tests tier stops after
+`kernel-tests`. A cluster job of `common` that never ran (Slurm, the node) does not
+stop the models: the job fails, and the model jobs still run.
+
+### Which models
+
+`scope.py` maps a PR's changed files to models (`models.py`). The PR test runs
+only the models InferenceX still benchmarks (the "default" models of
+<https://inferencex.semianalysis.com/infx/inference>). An entry with `"pr": False`
+is not in it: a model InferenceX lists as deprecated (DeepSeek-V4-Pro,
+Kimi-K3), one InferenceX does not benchmark (Qwen3.8-2.4T-A95B) or one whose
+checkpoint is not on the CI nodes. A dispatch with
+`models` still runs it, and the weekly run runs those it lists. Of the others:
 
 - a model whose own package code (`sgl_amd_mono/<pkg>/`) changed runs the
   **full** tier;
 - a change to `sgl_amd_mono/common/`, `sgl_amd_mono/__init__.py` or
   `pyproject.toml` runs every other model's **smoke** tier, and `common`;
 - a model whose tests changed (`test/...`) but not its package code runs the
-  **tests** tier: its unit, kernel and serving tests, with no base side, speed
-  test or accuracy benchmark, since the served kernels are the base branch's;
-- a PR that changes no model runs `common`: the unit tests and the common kernel
-  tests.
+  **tests** tier: its serving and kernel tests, with no base side, speed test or
+  accuracy benchmark, since the served kernels are the base branch's;
+- every PR runs `common` (`common-runtime`), before any model.
+- a PR whose package code changes in more than `FULL_TIER_MAX_MODELS` (3) models,
+  such as a refactor or an API move across packages, runs each of them at the
+  **smoke** tier instead of the full one, and `common` in full: fourteen full-tier
+  jobs would hold both GPU runners for most of a day. The weekly run runs them in
+  full; to run a PR in full anyway, run the workflow by hand with `models`.
+
+In a PR test, `common` leaves the TP4 fault sweep of the common kernel tests to the
+nightly (`PR_COMMON_KERNEL_DESELECT`, ~9 minutes); the TP2 fault test and the clean
+run still run on every PR. GitHub queues the model jobs when `common` ends, so on
+a busy day they wait behind jobs queued in the meantime.
 
 A PR's kernel tests run with `MONO_CI_QUICK_KERNELS=1`: a test whose sweep is long
 checks representative widths only (DeepSeek-V4.1's K1, K2 and target FFN launch at
@@ -75,17 +150,17 @@ these sides:
   only, read-only in the PR test and the nightly. The weekly run hands the files
   it writes to the directory's owner (the runner account).
 
-| Check | PR test, full tier | PR test, smoke tier | Nightly | Weekly |
-| --- | --- | --- | --- | --- |
-| Tests | unit (on the base branch too), the model's kernel tests and serving tests (`test/e2e`) | same | unit, kernel and serving tests | same |
-| Kernel microbenchmark | the model's timing scripts, base and PR | same | main | main |
-| Accuracy | sgl-eval GSM8K (1319 questions), on and off; GPQA too with `run-ci-extra` | the serving tests' GSM8K and KL bounds | GSM8K, GPQA Diamond (and MMMU-Pro for vision models), on | the nightly's and AIME26 x4, on and off |
-| E2E performance | InferenceX fixed length at the model's concurrencies, base and on | the gate concurrencies only | on (against the monokernel-off reference) | off and on |
-| Scope | the server's startup lines that say which steps the launches serve | same | same | same |
+| Check | PR test, full tier | PR test, smoke tier | Nightly, tests tier (models the PR test runs) | Nightly, full (a dispatch with `models`) | Weekly |
+| --- | --- | --- | --- | --- | --- |
+| Tests | unit (in `static-checks` and `common`, on the base branch too), the model's kernel tests and serving tests (`test/e2e`) | same | unit, kernel (the PR test's widths) and serving tests | unit, kernel and serving tests | same |
+| Kernel microbenchmark | the model's timing scripts, base and PR | same | main | main | main |
+| Accuracy | sgl-eval GSM8K (1319 questions), on and off; GPQA too with `run-ci-extra` | the serving tests' GSM8K and KL bounds | the serving tests' bounds | GSM8K, GPQA Diamond (and MMMU-Pro for vision models), on | every benchmark (AIME26 x4 too), on and off |
+| E2E performance | InferenceX fixed length at the model's concurrencies, base and on | the gate concurrencies only | none | on (against the monokernel-off reference) | off and on |
+| Scope | the server's startup lines that say which steps the launches serve | same | the serving tests | same | same |
 
 E2E performance is `sglang.benchmark.serving`: random 8k in / 1k out, range
 ratio 0.8, 10 prompts a slot. The report keeps median TPOT (p50), which gates, and
-output throughput, which warns on a loss over 2% at a covered concurrency; the
+output throughput, which warns on a loss over 5% at a covered concurrency; the
 other serving metrics swing too much with the monokernels to judge on. With the
 monokernels on, the accuracy benchmarks send no more requests at once than the
 launches cover (`gate_concurrency`): a wider step takes SGLang's own path, and its
@@ -120,10 +195,8 @@ The PR test's status fails when:
 - GSM8K (and GPQA, with `run-ci-extra`) loses significantly with the monokernels
   on: of the questions the on and off runs answer differently, the on run gets
   more wrong, and an exact one-sided McNemar test gives p < 0.05;
-- median TPOT is more than 2% worse than the base side at a covered concurrency
+- median TPOT is more than 5% worse than the base side at a covered concurrency (`PERF_LOSS`: a single run of the same code moves ~3.5%)
   (`gate_concurrency`); at the model's other concurrencies it is a warning;
-- for a `[Perf]` or `[Feat]` PR, none of the PR's models gains 5% or more in
-  median TPOT at a covered concurrency;
 - a step of the run (base, tests, on, off, e2e, ...) raised an error;
 - the PR changes existing lines of `.github/CODEOWNERS` (a new model's added
   owner line is a warning for the reviewer).
@@ -135,7 +208,7 @@ the pinned commit serves, a server with the monokernels on answering a few
 requests. A change in SGLang that the pinned commit does not follow, such as a
 field added to an op, fails that check the day the image picks it up.
 
-The nightly fails the same way on tests. It holds each on score to the model's
+The nightly fails the same way on tests. For a model it runs in full, it holds each on score to the model's
 `baseline` in `models.py`: GSM8K below it fails, the other benchmarks warn. A
 benchmark without a baseline is compared with the monokernel-off reference (the
 latest weekly off result) instead. Each weekly report suggests baselines (the off

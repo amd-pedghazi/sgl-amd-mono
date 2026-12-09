@@ -8,7 +8,9 @@ One launch a layer and rank, ``BLOCKS`` x ``THREADS``:
     gemv CTAs 56 ..   o_proj (448 x 16 rows, K = 1536 local): bf16 GEMV of the
                       core rows (plain loads: the previous launch wrote them) ->
                       bf16 partial -> pushed to every rank's AR region (system
-                      scope, this rank's slot)
+                      scope, this rank's slot). An FP8 o_proj (``O_FP8*``) is
+                      widened to bf16 in registers and its per-row scale
+                      applied to the fp32 sum, before the bf16 rounding
     attn CTAs 0 .. 55 per 128 columns: the 8 ranks' partials summed in rank
                       order (fp32 -> bf16: the custom all-reduce's result) ->
                       LDS delta; then K1's AttnRes stages with the MLP's weights:
@@ -28,7 +30,7 @@ from flydsl.expr import const_expr, gpu, range_constexpr
 from flydsl.expr.typing import Int32, Int64, T
 
 from sgl_amd_mono.common.ops import (
-    CM_NT,
+    bf2_f32,
     bf16_pair,
     bf16_round,
     ld_i32,
@@ -49,6 +51,7 @@ from sgl_amd_mono.common.plan import (
 )
 from sgl_amd_mono.common.sync import (
     Mailbox,
+    poll_sent,
     preg,
     put_sent,
     rearm_sent,
@@ -59,6 +62,7 @@ from sgl_amd_mono.common.sync import (
     shift,
     sreg,
 )
+from sgl_amd_mono.kimi_k3.gfx950.stages import wfmt
 from sgl_amd_mono.kimi_k3.gfx950.stages.dims import (
     COLS,
     HIDDEN,
@@ -89,6 +93,10 @@ OKCH = OK // 128  # 12 chunks
 GEMV0 = NA  # the first gemv CTA
 GEMV_N = BLOCKS - NA  # 200
 TL_POINTS = 6  # start, gemv, pushed, reduced, slice/gate, mix
+
+# o_proj's weight formats (``c["ofmt"]``), [7168, 1536]: see stages.wfmt. FP8
+# halves o_proj's bytes.
+O_BF16, O_FP8, O_FP8_SHUFFLED = wfmt.BF16, wfmt.FP8, wfmt.FP8_SHUFFLED
 
 _STREAM = fx.Stream(None)
 
@@ -127,13 +135,29 @@ def scratch_bytes(key: AttnPostBuild) -> int:
 
 def o_loads(c, rg):
     """Rows 16 rg .. of o_proj, this wave's K chunks (wave, wave + 8 < 12): a lane
-    64 B of its row a chunk."""
+    32 of its row's elements a chunk, 8 at k = 8 g + 32 q, q < 4 (``stage_o``
+    reads the same k from LDS). bf16: 4 x 16 B of the row; FP8: 4 x 8 B."""
     lane, wave = c["lane"], c["wave"]
-    r_w = rsrc(c["args"]["w_o"])
+    # a wave's second chunk is past K on waves 4 .. 7 (``stage_o`` zeroes its
+    # product): with ``o_dead`` zero-range loads there, no memory request
+    dead = c.get("o_dead", False)
+    nbs = [None, None]
+    if const_expr(dead):
+        live1 = uniform(wave) + WAVES < OKCH
+        nbs[1] = live1.select(fx.Int64(0xFFFFFFFF), fx.Int64(0))
+    if c["ofmt"] != O_BF16:
+        return [
+            wfmt.fp8_loads(
+                w=c["args"]["w_o"], fmt=c["ofmt"], lane=lane, rg=rg, k=OK,
+                chunks=[fx.min(wave + WAVES * i, OKCH - 1)], nbytes=nbs[i],
+            )[0]
+            for i in range(2)
+        ]  # fmt: skip
     row = rg * ROWS + lane % ROWS
     g = lane // ROWS
     out = []
     for i in range(2):
+        r_w = rsrc(c["args"]["w_o"], nbs[i])
         ch = fx.min(wave + WAVES * i, OKCH - 1)
         base = (row * OK + ch * 128 + g * 8) // 2
         out.append(
@@ -144,7 +168,7 @@ def o_loads(c, rg):
                         base + 16 * q,
                         vec_width=4,
                         dtype=T.i32,
-                        cache_modifier=CM_NT,
+                        cache_modifier=0,
                     )
                 )
                 for q in range(4)
@@ -153,17 +177,73 @@ def o_loads(c, rg):
     return out
 
 
+# Rows ``row`` and ``row + 1``'s fp32 sums; an FP8 o_proj's per-channel
+# scale applied, as its GEMM applies it. A plain function: under a traced
+# ``if``, FlyDSL would carry ``c`` through the branch.
+def o_scaled(c, row, v0, v1):
+    if c["ofmt"] == O_BF16:
+        return v0, v1
+    sc = fx.Vector(
+        bo.buffer_load(rsrc(c["args"]["w_os"]), row, vec_width=2, dtype=T.f32)
+    )
+    return v0 * sc[0], v1 * sc[1]
+
+
+def core_issue(c):
+    """``load_core``'s loads, issued: a caller puts loads of its own between
+    them and ``core_store`` (a wave's loads are served in issue order)."""
+    s, tid = c["S"], c["tid"]
+    words = s * OK // 8
+    return [
+        fx.Vector(
+            bo.buffer_load(
+                rsrc(c["args"]["core"]),
+                fx.min(tid + THREADS * i, words - 1) * 4,
+                vec_width=4,
+                dtype=T.i32,
+            )
+        )
+        for i in range((words + THREADS - 1) // THREADS)
+    ]
+
+
+@flyc.jit
+def core_store(c, vs):
+    """``core_issue``'s words -> LDS, rows padded (``load_core``'s)."""
+    s, tid = c["S"], c["tid"]
+    words = s * OK // 8
+    row = OK + LDS_PAD
+    for i in range_constexpr(len(vs)):
+        e = fx.min(tid + THREADS * i, words - 1)
+        t = e // (OK // 8)
+        k = e % (OK // 8) * 8
+        if tid + THREADS * i < words:
+            fx.ptr_store(vs[i], c["xl"] + (t * row + k) // 2)
+    gpu.barrier()
+
+
 @flyc.jit
 def load_core(c):
     """The core rows (S x 1536 bf16) -> LDS, rows padded."""
     s, tid = c["S"], c["tid"]
     words = s * OK // 8
     row = OK + LDS_PAD
-    for i in range_constexpr((words + THREADS - 1) // THREADS):
-        e = fx.min(tid + THREADS * i, words - 1)
-        v = fx.Vector(
-            bo.buffer_load(rsrc(c["args"]["core"]), e * 4, vec_width=4, dtype=T.i32)
+    rounds = (words + THREADS - 1) // THREADS
+    # every round's load before any LDS store, so none waits for an earlier one
+    vs = [
+        fx.Vector(
+            bo.buffer_load(
+                rsrc(c["args"]["core"]),
+                fx.min(tid + THREADS * i, words - 1) * 4,
+                vec_width=4,
+                dtype=T.i32,
+            )
         )
+        for i in range(rounds)
+    ]
+    for i in range_constexpr(rounds):
+        e = fx.min(tid + THREADS * i, words - 1)
+        v = vs[i]
         t = e // (OK // 8)
         k = e % (OK // 8) * 8
         if tid + THREADS * i < words:
@@ -197,15 +277,20 @@ def stage_o(c, rg, ops):
                 [live.select(xb[d], fx.Int32(0)) for d in range(4)], fx.Int32
             )
             acc = mfma_bf16(
-                ops[i][q].bitcast(fx.BFloat16), xb.bitcast(fx.BFloat16), acc
+                wfmt.operand(fmt=c["ofmt"], w=ops[i][q]), xb.bitcast(fx.BFloat16), acc
             )
     fx.ptr_store(acc, red + (wave * 64 + lane) * 4)
     gpu.barrier()
     if tid < s * (ROWS // 2):
         tt = tid // (ROWS // 2)
         rp = tid % (ROWS // 2)
-        v0 = bf16_round(row_sum(red, 2 * rp, tt))
-        v1 = bf16_round(row_sum(red, 2 * rp + 1, tt))
+        v0, v1 = o_scaled(
+            c,
+            row=rg * ROWS + 2 * rp,
+            v0=row_sum(red, 2 * rp, tt),
+            v1=row_sum(red, 2 * rp + 1, tt),
+        )
+        v0, v1 = bf16_round(v0), bf16_round(v1)
         if const_expr(sent_ar):
             si = sent_ix(c["rank"], rg * ROWS + 2 * rp, tt, s, HIDDEN)
             word = sent_word(bf16_pair(v0, v1))
@@ -243,6 +328,36 @@ def stage_reduce(c, task):
         fx.ptr_store(bf16_round(lo), c["delta_lds"] + (t * COLS + 2 * cp))
         fx.ptr_store(bf16_round(hi), c["delta_lds"] + (t * COLS + 2 * cp + 1))
     gpu.barrier()
+
+
+@flyc.jit
+def stage_reduce_half(c, task):
+    """``stage_reduce`` (sentinel form) on the first half of the CTA, two
+    (token, column pair) items a thread, the same sums in rank order -> delta
+    in LDS; the other half's threads skip it (the caller's barrier follows)."""
+    s, tid = c["S"], c["tid"]
+    half = THREADS // 2
+    n = s * (COLS // 2)
+    if tid < half:
+        items = [tid + half * r for r in range((n + half - 1) // half)]
+        tcs = [sent_item(fx.min(k, n - 1), s) for k in items]
+        idx = []
+        for t, cp in tcs:
+            col = task * COLS + 2 * cp
+            idx += [sent_ix(src, col, t, s, HIDDEN) for src in range(TP)]
+        lives = []
+        for k in items:
+            lives += [k < n] * TP
+        ws = poll_sent(c["ars_own"], idx, lives, rearm=False)
+        for r in range_constexpr(len(items)):
+            t, cp = tcs[r]
+            lo, hi = bf2_f32(ws[r * TP])
+            for src in range_constexpr(1, TP):
+                l2, h2 = bf2_f32(ws[r * TP + src])
+                lo, hi = lo + l2, hi + h2
+            if items[r] < n:
+                fx.ptr_store(bf16_round(lo), c["delta_lds"] + (t * COLS + 2 * cp))
+                fx.ptr_store(bf16_round(hi), c["delta_lds"] + (t * COLS + 2 * cp + 1))
 
 
 @flyc.jit
@@ -317,6 +432,7 @@ def build(key: AttnPostBuild):
             "debug": False,
             "eps": key.eps,
             "out_eps": key.out_eps,
+            "ofmt": O_BF16,
             "put": mb.put,
             "put_bf": mb.put_bf,
             "poll": mb.poll,

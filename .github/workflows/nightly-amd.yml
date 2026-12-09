@@ -3,8 +3,11 @@ name: Nightly (AMD)
 # main on the newest SGLang ROCm image, each nightly model (`nightly` in
 # scripts/ci/models.py; the weekly run adds the `weekly` models): its tests,
 # accuracy benchmarks and speed test.
-# Sunday to Friday, the nightly runs the monokernels on only, skips the `weekly`
-# benchmarks (AIME26 x4) and holds the scores to each model's fixed `baseline`.
+# Sunday to Friday, a nightly model the PR test runs (every change to it is
+# measured there; all of them today) runs at the tests tier: its tests and serving
+# tests on the new image, no benchmark or speed test (models.py, nightly_tier). One
+# it does not run would run in full: monokernels on only, no `weekly` benchmarks
+# (AIME26 x4), the scores held to its fixed `baseline`.
 # Saturday's weekly run has every benchmark with the monokernels on and off; its
 # off results become the monokernel-off reference (monokernel_off_ref) the nightly
 # and the PR test read until the next one. See scripts/ci/README.md.
@@ -23,6 +26,11 @@ on:
       models:
         description: "Models to run instead of the nightly set, comma-separated (see scripts/ci/models.py)"
         default: ""
+      tier:
+        description: "Tier for the models in `models`: full (benchmarks too) or tests (tests only, as the nightly runs its models)"
+        type: choice
+        options: [full, tests]
+        default: full
       image:
         description: "SGLang ROCm image (default: the newest rocm/sgl-dev v*-rocm10-mi35x-YYYYMMDD)"
         default: ""
@@ -30,8 +38,13 @@ on:
 permissions:
   contents: read
 
+# One nightly at a time on main, and one weekly run (it writes the shared monokernel-off
+# reference). Another dispatch from a branch (a CI change, or a fix the CI bot re-runs) has
+# a group of its own: a group keeps one pending run, and a newer one cancels it, so in the
+# shared group that dispatch would cancel a scheduled nightly waiting there, or be cancelled
+# by the next one. Its jobs wait for the two runners instead.
 concurrency:
-  group: nightly-amd
+  group: ${{ (github.ref == 'refs/heads/main' || inputs.weekly) && 'nightly-amd' || format('nightly-amd-{0}', github.ref) }}
   cancel-in-progress: false
 
 jobs:
@@ -52,12 +65,13 @@ jobs:
         id: matrix
         env:
           MODELS: ${{ inputs.models }}
+          TIER: ${{ inputs.tier || 'full' }}
           WEEKLY: ${{ github.event.schedule == '17 5 * * 6' || inputs.weekly }}
         run: |
           mode=nightly; [[ "$WEEKLY" == true ]] && mode=weekly
           echo "mode=$mode" >> "$GITHUB_OUTPUT"
           if [[ -n "$MODELS" ]]; then
-            matrix="$(jq -cn --arg m "$MODELS" '$m | split(",") | map(gsub(" "; "")) | map(select(length > 0)) | map({model: ., tier: "full"})')"
+            matrix="$(jq -cn --arg m "$MODELS" --arg t "$TIER" '$m | split(",") | map(gsub(" "; "")) | map(select(length > 0)) | map({model: ., tier: $t})')"
           else
             matrix="$(python3 scripts/ci/models.py "$mode")"
           fi

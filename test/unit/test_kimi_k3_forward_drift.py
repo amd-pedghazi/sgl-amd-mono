@@ -28,8 +28,10 @@ PINNED = {
         "e35d07d1e2292cff",
         "_Built.forward",
     ),
+    # SGLang a841149815: the multimodal sequence-parallel gather also needs
+    # pp world size 1 and embeds; routed steps never take that branch
     ("KimiK3LinearForCausalLM", "forward"): (
-        "5e4cdf27ba334b47",
+        "888cd7741f789536",
         "_Built.language_forward",
     ),
     ("KimiK3LinearModel", "forward"): (
@@ -46,7 +48,8 @@ PINNED = {
     ),
     # what _run_self_attn runs outside a sequence-parallel prefill
     ("KimiK3DecoderLayer", "_attend"): (
-        "db0671598e61f00b",
+        # SGLang #53323 ends it with an NPU-only KV prefetch (a no-op on ROCm)
+        "51156f11b0b3b988",
         "_Built._pre_o_proj",
     ),
 }

@@ -16,7 +16,10 @@ gathered embedding rows, and writes the spec's step tables (``--step-rows``: the
 step's rows, fewer than the width); ``--check-head``: the tail's logits against a
 torch tail and an f32 tail; ``--replays N``: a graph of ``--layers`` launches
 replays the eager step bitwise; ``--verify L`` (``kda`` or ``dsa``): an MTP verify
-launch of L rows a request equals its tokens' L decode launches bitwise."""
+launch of L rows a request equals its tokens' L decode launches bitwise;
+``--check-state-bf16`` (``kda``, ``dense`` or ``embed``, with or without
+``--verify``): a launch on a bf16 recurrent state equals the f32 launch on the same
+values, its written state and verify scratch the f32 ones rounded to bf16."""
 
 import argparse
 import os
@@ -718,12 +721,49 @@ def check_keys(args, rank, tp, group, device) -> bool:
         return out[1].clone(), sel.view(rows, SEL_STRIDE, 2).clone(), c.idx_cache
 
     base, sel, idx = run(caches.kv_cache.clone())
+    cmp_ok = True
+    if args.compare_select:
+        # the one-CTA pool select on the same inputs: the same tokens and output
+        rt1 = FlashRuntime(replace(key, select_ctas=False), rank, group, device)
+        rt1.set_deadline(args.deadline)
+        op1 = FlashLayerOp(
+            rt1, ffn_weights(rank, tp, device), 0, dsa=dsa_weights(rank, tp, device)
+        )
+        c1 = replace(
+            caches,
+            kv_cache=caches.kv_cache.clone(),
+            idx_cache=caches.idx_cache.clone(),
+            tail_k=caches.tail_k.clone(),
+            tail_g=caches.tail_g.clone(),
+        )
+        out1 = op1.launch(x, res, post, comb, caches=c1, rows=table, page_table=pt)
+        torch.cuda.synchronize()
+        sel1 = rt1.scratch[rt1.sc["tok_sel"] :].view(torch.int32)
+        sel1 = sel1[: 2 * rows * SEL_STRIDE].view(rows, SEL_STRIDE, 2)
+        for r, n in enumerate(key_lens):
+            m = TOPK_TOKENS + n % KPOOL if n // KPOOL > TOPK_POOLS else 0
+            same_sel = torch.equal(sel[r, :m, 0], sel1[r, :m, 0])
+            same_row = torch.equal(base[r], out1[1][r])
+            print(
+                f"rank {rank} row {r} ({n} tokens): slices vs one-CTA select: "
+                f"tokens {same_sel}, output {same_row}",
+                flush=True,
+            )
+            if not same_sel:
+                bad = (sel[r, :m, 0] != sel1[r, :m, 0]).nonzero()[:8].flatten().tolist()
+                print(
+                    f"  first diffs at {bad}: {sel[r, bad, 0].tolist()} vs "
+                    f"{sel1[r, bad, 0].tolist()}",
+                    flush=True,
+                )
+            cmp_ok = cmp_ok and same_sel and same_row
+        rt1.close()
     pool_scores = index_scores(rt, rows, idx, pt)
     # (token, launch tag) pairs; kv_ready holds this launch's tag
     tags = rt.scratch[rt.sc["kv_ready"] :].view(torch.int32)[1 : 2 * rows : 2].clone()
     sel, sel_tags = sel[..., 0], sel[..., 1]
     g = _gen(30, device)
-    ok = True
+    ok = cmp_ok
     for r, n in enumerate(key_lens):
         bound, tail = n // KPOOL, n % KPOOL
         if bound <= TOPK_POOLS:
@@ -1338,6 +1378,116 @@ def check_verify(args, rank, tp, group, device) -> bool:
     return ok
 
 
+def check_state_bf16(args, rank, tp, group, device) -> bool:
+    """A KDA launch on a bf16 recurrent state (``FlashBuild.state_bf16``) against
+    the f32 launch on the same values (the f32 state rounded to bf16 first), at the
+    same width; ``--kind`` ``kda``, ``dense`` (KDA and the dense MLP) or ``embed``
+    (the dense layer 0 from the step's tokens); a decode launch, or with ``--verify``
+    a verify launch: equal outputs and conv state (with ``--verify`` conv windows),
+    and the bf16 launch's written recurrent state (with ``--verify`` its verify
+    scratch) equal to the f32 launch's rounded to bf16."""
+    from msgspec.structs import replace
+
+    from sgl_amd_mono.common import guard
+    from sgl_amd_mono.glm53_flash.gfx950.config import (
+        KDA_DIM,
+        KDA_HEADS,
+        KDA_PROJ,
+    )
+    from sgl_amd_mono.glm53_flash.gfx950.kernel import FlashBuild
+    from sgl_amd_mono.glm53_flash.gfx950.runner import FlashLayerOp, FlashRuntime
+
+    kind, W, L = args.kind, args.rows, max(args.verify, 1)
+    if kind not in ("kda", "dense", "embed"):
+        raise SystemExit("--check-state-bf16 takes --kind kda, dense or embed")
+    dense = kind != "kda"
+    R = W // L
+    P, H, D = KDA_PROJ // tp, KDA_HEADS // tp, KDA_DIM
+    ffn = dense_weights(rank, tp, device) if dense else ffn_weights(rank, tp, device)
+    attn = kda_weights(rank, tp, device)
+    emb = embedding(rank, tp, device)[0] if kind == "embed" else None
+    ins = layer_inputs(W, device)
+    if kind == "embed":
+        x, res, post, comb = ins
+        ins = (torch.zeros_like(x), torch.zeros_like(res), torch.ones_like(post))
+        ins += (torch.zeros_like(comb),)
+    base, _ = kda_state(W, tp, device)
+    rec16 = base.rec_state.bfloat16()
+    idx = torch.zeros(W, dtype=torch.int32, device=device)
+    if L > 1:
+        idx[: R * L] = torch.arange(1, R + 1, device=device).repeat_interleave(L)
+    else:
+        idx[:] = torch.arange(1, W + 1, device=device)
+    runs = {}
+    for bf16, rec in ((False, rec16.float()), (True, rec16)):
+        key = FlashBuild(
+            rows=W,
+            tp=tp,
+            launches_per_step=1,
+            inter=GLOBAL_INTER // tp,
+            kda=True,
+            state_bf16=bf16,
+            dense=dense,
+            tokens=kind == "embed",
+            verify=L,
+            grouped=W >= GROUPED_FROM and not dense,
+            stop=False,
+        )
+        rt = FlashRuntime(key, rank, group, device)
+        rt.set_deadline(args.deadline)
+        state = replace(base, conv_state=base.conv_state.clone(), rec_state=rec.clone())
+        if L > 1:
+            state = replace(
+                state,
+                inter_rec=torch.full(
+                    (R + 1, L, H, D, D), float("nan"), dtype=rec.dtype, device=device
+                ),
+                inter_conv=torch.zeros(
+                    R + 1, L, 3, 3 * P, dtype=torch.bfloat16, device=device
+                ),
+            )
+        # an embed launch writes the step's tables: each side its own copy
+        step = step_inputs(W, W, tp, device) if kind == "embed" else None
+        out = FlashLayerOp(rt, ffn, 0, kda=attn, embedding=emb).launch(
+            *ins, state=state, state_idx=idx, step=step
+        )
+        rt.advance_step()
+        torch.cuda.synchronize()
+        words = rt.epoch[guard.ERR_DEADLINE : guard.ERR_FAULT + 1].tolist()
+        if any(words):
+            print(f"rank {rank}: bf16 {bf16}: error words {words}", flush=True)
+            return False
+        runs[bf16] = (tuple(t.clone() for t in out), state, rt)
+    (f_out, f_st, _), (b_out, b_st, _) = runs[False], runs[True]
+    ok = True
+    for n, (a, b) in enumerate(zip(f_out, b_out)):
+        same = torch.equal(a, b)
+        ok &= same
+        print(f"rank {rank}: output {n} equal {same}")
+    pairs = [("conv_state", f_st.conv_state, b_st.conv_state)]
+    if L > 1:
+        pairs += [
+            ("rec_state (unchanged)", rec16, b_st.rec_state),
+            ("inter_rec", f_st.inter_rec[:R].bfloat16(), b_st.inter_rec[:R]),
+            ("inter_conv", f_st.inter_conv[:R], b_st.inter_conv[:R]),
+        ]
+    else:
+        changed = not torch.equal(b_st.rec_state[1 : W + 1], rec16[1 : W + 1])
+        ok &= changed
+        print(f"rank {rank}: the bf16 launch wrote its rows' state {changed}")
+        pairs.append(("rec_state", f_st.rec_state.bfloat16(), b_st.rec_state))
+    for name, a, b in pairs:
+        same = torch.equal(a, b)
+        ok &= same
+        print(f"rank {rank}: {name} equal {same}")
+    print(
+        f"rank {rank}: bf16 state vs f32 state ({kind}, {W} rows, verify {L}) ok {ok}"
+    )
+    for _, _, rt in runs.values():
+        rt.close()
+    return ok
+
+
 def _changed_rows(before: torch.Tensor, after: torch.Tensor) -> set:
     d = (before != after).reshape(before.shape[0], -1).any(1)
     return set(d.nonzero().flatten().tolist())
@@ -1399,6 +1549,11 @@ def main() -> int:
     ap.add_argument("--compare-shuffled", action="store_true")
     ap.add_argument("--check-routing", action="store_true")
     ap.add_argument("--check-keys", action="store_true")
+    ap.add_argument(
+        "--compare-select",
+        action="store_true",
+        help="with --check-keys: the pool select on slices equals the one-CTA one",
+    )
     ap.add_argument("--check-dense", action="store_true")
     ap.add_argument("--check-embed", action="store_true")
     ap.add_argument("--check-head", action="store_true")
@@ -1411,6 +1566,12 @@ def main() -> int:
     )
     ap.add_argument(
         "--writes", action="store_true", help="check the rows a launch writes"
+    )
+    ap.add_argument(
+        "--check-state-bf16",
+        action="store_true",
+        help="a kda, dense or embed launch on a bf16 state vs on f32 (with --verify: "
+        "a verify launch)",
     )
     args = ap.parse_args()
     MAX_LEN = args.max_len
@@ -1427,6 +1588,7 @@ def main() -> int:
         (args.check_dense, check_dense),
         (args.check_embed, check_embed),
         (args.check_head, check_head),
+        (args.check_state_bf16, check_state_bf16),
         (args.replays, check_replays),
         (args.verify, check_verify),
     ):
