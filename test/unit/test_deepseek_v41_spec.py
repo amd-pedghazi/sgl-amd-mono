@@ -203,19 +203,29 @@ def test_a_step_above_48_rows_needs_the_asm_layers():
 RECIPE_BS = [*range(1, 9), *range(10, 33, 2), *range(40, 65, 4), *range(72, 257, 8)]
 
 
-def _wide_widths(monkeypatch, *, env=None, algorithm="DSPARK", tokens=6, graphs=True):
-    """``_wide_widths`` on a published TP4 server with the recipe's capture sizes."""
+def _wide_widths(
+    monkeypatch, *, switches=((), 64), algorithm="DSPARK", tokens=6, graphs=True
+):
+    """``_wide_widths`` on a published TP4 server with the recipe's capture sizes.
+    ``switches``: the values of SGLANG_DSPARK_VERIFY_WIDTHS and
+    SGLANG_DSPARK_VERIFY_WIDTH_MAX_BS, or None for an SGLang without them."""
     import sglang.srt.runtime_context as rc
+    from sglang.srt.environ import Envs
     from sglang.srt.model_executor.cuda_graph_config import Backend
 
     from sgl_amd_mono.deepseek_v41.asm.kernels import build
 
     monkeypatch.setattr(rc, "get_parallel", lambda: SimpleNamespace(tp_size=4))
     monkeypatch.setattr(build, "toolchain_missing", lambda: None)
-    for name in ("SGLANG_DSPARK_VERIFY_WIDTHS", "SGLANG_DSPARK_VERIFY_WIDTH_MAX_BS"):
-        monkeypatch.delenv(name, raising=False)
-    for name, value in (env or {}).items():
-        monkeypatch.setenv(name, value)
+    for name, value in zip(
+        ("SGLANG_DSPARK_VERIFY_WIDTHS", "SGLANG_DSPARK_VERIFY_WIDTH_MAX_BS"),
+        switches or (None, None),
+    ):
+        if switches is None:
+            monkeypatch.delattr(Envs, name, raising=False)
+        else:
+            field = SimpleNamespace(get=lambda value=value: value)
+            monkeypatch.setattr(Envs, name, field, raising=False)
     monkeypatch.setattr(dsv41, "WIDE", True)
     decode = SimpleNamespace(
         bs=RECIPE_BS, backend="graph" if graphs else Backend.DISABLED
@@ -245,32 +255,23 @@ def _wide_widths(monkeypatch, *, env=None, algorithm="DSPARK", tokens=6, graphs=
 def test_wide_widths_cover_each_verify_width(monkeypatch):
     full = _wide_widths(monkeypatch)
     assert full == (60, 72, 84, 96, 108, 120, 132, 144, 156, 168, 180, 192, 240)
+    # an SGLang without the two switches keeps the verify rows
+    assert _wide_widths(monkeypatch, switches=None) == full
     # SGLang's binding routes DSpark's 4-row verify steps up to the bs limit (64)
-    on = _wide_widths(monkeypatch, env={"SGLANG_DSPARK_VERIFY_WIDTHS": "4"})
+    on = _wide_widths(monkeypatch, switches=(("4",), 64))
     new = (56, 64, 80, 88, 104, 112, 128, 160, 176, 208, 224, 256)
     assert sorted(set(on) - set(full)) == list(new)
     assert set(full) <= set(on)
-    limited = _wide_widths(
-        monkeypatch,
-        env={
-            "SGLANG_DSPARK_VERIFY_WIDTHS": "4",
-            "SGLANG_DSPARK_VERIFY_WIDTH_MAX_BS": "16",
-        },
-    )
+    limited = _wide_widths(monkeypatch, switches=(("4",), 16))
     assert sorted(set(limited) - set(full)) == [56, 64]
     # without graphs: every row of whole requests, the 4-row ones up to the bs limit
-    eager = _wide_widths(
-        monkeypatch, env={"SGLANG_DSPARK_VERIFY_WIDTHS": "4"}, graphs=False
-    )
+    eager = _wide_widths(monkeypatch, switches=(("4",), 64), graphs=False)
     assert eager == tuple(
         w for w in range(49, 257) if w % 6 == 0 or (w % 4 == 0 and w // 4 <= 64)
     )
     # the switch is DSpark's: a decode server's widths ignore it
     decode = _wide_widths(
-        monkeypatch,
-        env={"SGLANG_DSPARK_VERIFY_WIDTHS": "4"},
-        algorithm=None,
-        tokens=None,
+        monkeypatch, switches=(("4",), 64), algorithm=None, tokens=None
     )
     assert decode == tuple(bs for bs in RECIPE_BS if bs > 48)
 

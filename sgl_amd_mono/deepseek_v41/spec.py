@@ -158,10 +158,9 @@ SGLANG_READS = {
         "SGLANG_HIP_DSV41_INDEX_K_PAGE8",
         "SGLANG_SIMULATE_UNIFORM_EXPERTS",
         "SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS",
-        # DSpark's extra static verify widths (``_wide_widths``)
+        # DSpark's extra static verify widths (``_wide_widths``); their two switches
+        # are read with getattr, so an SGLang without them keeps the verify rows
         "envs",
-        "SGLANG_DSPARK_VERIFY_WIDTHS",
-        "SGLANG_DSPARK_VERIFY_WIDTH_MAX_BS",
     ),
     # an index source's compressor, between K1 and K2
     "srt/layers/attention/deepseek_v4_backend.py": (
@@ -497,8 +496,9 @@ def _wide_widths() -> tuple[int, ...]:
     published. Before that (when the binding aligns the capture sizes) there are none, so
     the capture sizes stay the monokernel's and the asm layers take the captured sizes as
     they are. DSpark's extra static verify widths (SGLANG_DSPARK_VERIFY_WIDTHS) add
-    their rows up to their batch limit, as SGLang's binding routes them. None either on a
-    server that cannot run them (``_wide_off``, logged): the monokernel keeps its widths."""
+    their rows up to their batch limit, as SGLang's binding routes them; an SGLang
+    without the switch adds none. None either on a server that cannot run them
+    (``_wide_off``, logged): the monokernel keeps its widths."""
     if not WIDE:
         return ()
     from sglang.srt.environ import envs
@@ -524,13 +524,11 @@ def _wide_widths() -> tuple[int, ...]:
     )
     # (tokens a request, the largest batch; None: every batch)
     widths = [(tokens, None)]
-    if sp.speculative_algorithm == "DSPARK":
-        max_bs = envs.SGLANG_DSPARK_VERIFY_WIDTH_MAX_BS.get()
-        widths += [
-            (int(w), max_bs)
-            for w in envs.SGLANG_DSPARK_VERIFY_WIDTHS.get()
-            if str(w).strip()
-        ]
+    extra = getattr(envs, "SGLANG_DSPARK_VERIFY_WIDTHS", None)
+    limit = getattr(envs, "SGLANG_DSPARK_VERIFY_WIDTH_MAX_BS", None)
+    if sp.speculative_algorithm == "DSPARK" and extra is not None and limit is not None:
+        max_bs = limit.get()
+        widths += [(int(w), max_bs) for w in extra.get() if str(w).strip()]
     graph = get_exec().graph.cuda_graph_config
     if graph is None or graph.decode.backend == Backend.DISABLED:
         rows = [
