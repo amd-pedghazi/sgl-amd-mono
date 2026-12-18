@@ -1,8 +1,8 @@
 # GLM-5.3 monokernels on gfx950
 
 `sgl_amd_mono/glm53/` runs GLM-5.3's decode and MTP verify steps of up to 16 rows (12 at TP 4) on MI355X (gfx950),
-at TP 4 or 8 (and of up to 4 rows at TP 2, see [Widths by TP size](#widths-by-tp-size)), through SGLang's monokernel
-interface (RFC sgl-project/sglang#43949). Each of the 78 decoder layers is one launch, and the final norm, LM head
+at TP 4 or 8 (and up to 12 target verify rows at TP 2 with A4W4, see [Widths by TP size](#widths-by-tp-size)),
+through SGLang's monokernel interface (RFC sgl-project/sglang#43949). Each of the 78 decoder layers is one launch, and the final norm, LM head
 and logits all-gather are one more (the tail). The NextN draft's steps run on the same launches. SGLang's forward
 runs prefill, extend and the steps wider than the TP size's widths.
 
@@ -61,7 +61,7 @@ and the routed steps that fall back.
 | --- | --- | --- | --- | --- |
 | 8 | 8 | 2, 4, 8, 12, 16 | concurrency 1 to 16 | 1 to 4 requests (4 to 16 verify rows) |
 | 4 | 16 | 2, 4, 8, 12 | concurrency 1 to 12 | 1 to 3 requests (4 to 12 verify rows) |
-| 2 | 32 | 4 | concurrency 1 to 4 | 1 request (4 verify rows) |
+| 2 | 32 | 4 (A4W4 MTP target: 4, 8, 12) | concurrency 1 to 4 | A4W4: 1 to 3 requests; other layouts: 1 request |
 
 At TP 4 a rank has 16 attention heads, and a 16-row launch's LDS arena outgrows the 160 KiB a workgroup has, so
 `spec.TP_WIDTHS` caps TP 4 at 12 rows. Up to 8 rows a launch's arena stays within 128 KiB. GLM-5.2's MXFP4 experts on
@@ -72,17 +72,34 @@ The NextN draft runs its extends of whole requests on the launches as the target
 rows that are not a width runs at the next one, with pad rows, and one past the TP size's cap runs SGLang's forward.
 It runs its decode steps of up to 4 rows on the launches; a draft decode step of 5 or more rows runs SGLang's forward.
 
-TP 2 serves only the MXFP4 checkpoint (`amd/GLM-5.3-Quark-MXFP4-AttnFP8`), the only one that fits on two GPUs, and
-builds width 4 only:
+On the A4W4 `amd/GLM-5.3-Quark-MXFP4-AttnFP8` checkpoint at TP 2,
+four configured draft tokens use widths 4, 8, and 12 for one, two, and three
+requests. Six configured draft tokens use width 8 (two pad rows) for one request
+and width 12 for two. Wider batches use stock target verification; one 12-token
+chain is not supported. Ordinary TP 2 decode and GLM-5.2 launches are unchanged.
 
-- **No width 8.** With 1024 expert rows a rank, an 8-row MoE's mid and down products outgrow the launch's 128 KiB of
-  LDS.
-- **No width 2.** The indexer launch faults below 4 rows at TP 2, so steps of 1 to 3 rows run at width 4 (padded).
+The wide TP 2 target kernels tile the output projection and the LM head over rows and accumulate expert-down
+products directly to stay within 128 KiB of LDS. At TP 2, NextN retains its width-4 launches:
+its extends wider than four rows use stock SGLang.
 
-With MTP, a verify step has (draft tokens) x (requests) rows, so at TP 2 the kernels take 1 request with 4 draft
-tokens, or up to 2 with 2. The NextN draft builds its extend launch only at width 4 too: a draft extend of another
-row count (1 request with 2 draft tokens; any with 3) runs SGLang's forward, and with 3 draft tokens the draft builds
-no extend launch at all. Its decode steps run at width 4.
+For six draft tokens at up to two concurrent requests, add these flags to the TP 2 recipe:
+
+```text
+--enable-amd-monokernel --speculative-algorithm EAGLE
+--speculative-num-steps 5 --speculative-eagle-topk 1 --speculative-num-draft-tokens 6
+--max-running-requests 2 --cuda-graph-max-bs-decode 2
+```
+
+For four draft tokens at up to three concurrent requests, use `--speculative-num-steps 3`,
+`--speculative-num-draft-tokens 4`, `--max-running-requests 3`, and
+`--cuda-graph-max-bs-decode 3` with the same recipe.
+
+For a TP 2 synthetic index-layer timing at about 8K context, use
+`torchrun --nproc-per-node=2 test/kernels/glm53/time_layers.py --kind index --rows 8,12 --mxfp4 --verify-tokens 6`.
+The TP 2 MTP servers are `test/e2e/glm53_tp2_mtp_server.py` (`ARGS` for four draft tokens, `ARGS_MTP6` for six),
+and `test/e2e/test_glm53_tp2_mtp_server.py`, the `glm53_mxfp4_tp2` CI job's `server-tests`, checks both ranks' routing,
+graph replay at each supported batch size and at the first batch above each MTP configuration's limit, decode against
+prefill (KL), and each covered layer in check mode.
 
 Long prompts at TP 2 also need two prefill fixes outside this package: one 131072-token chunk (the e2e recipe's
 `--chunked-prefill-size`) passes 2^31 elements in two Triton kernels' int32 offsets above 116,508 tokens at 32 heads a

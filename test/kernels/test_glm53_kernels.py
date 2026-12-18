@@ -1,6 +1,6 @@
 """The GLM-5.3 gfx950 layer launch on random weights in SGLang's layouts (RFC
-#43949), under torchrun at TP4 and TP8 (``glm53/check_layer.py``), at every width the
-spec builds at that TP size: each launch kind finishes on every rank with no error
+#43949), under torchrun at TP2, TP4 and TP8 (``glm53/check_layer.py``), at every width
+the spec builds at that TP size: each launch kind finishes on every rank with no error
 word and the same output, on the bf16 and the E4M3 MLA cache, and writes exactly its
 live rows' cache rows (none of a pad row's); a step of 2 to 4 requests' verify rows
 equals a 4-row launch of each request (FP8 and MXFP4 MLPs, and MXFP4 experts on
@@ -19,7 +19,12 @@ launch of its kind fed its own entry rows, bitwise, with its entry within its
 bounds, its step tables equal to the torch ops, and a draft step's graph replaying
 bitwise (``glm53/check_nextn.py``). With MXFP4 MLPs: each
 launch kind's MLP against the AITER ops SGLang runs (``glm53/check_mxfp4.py``), the
-cache writes, the graph replays and the NextN launches as above."""
+cache writes, the graph replays and the NextN launches as above. At TP2 with A4W4
+weights, the MTP verify launches of widths 8 and 12 (MTP4 chains, and MTP6 chains
+with pad rows): the dense layers, the shared and indexer layers and the tail write
+only their live rows' caches, tag their selections and replay the eager step; the
+experts, routed slots repeated across rows included, within the AITER ops; and each
+row's exact top-k at about 8K and 100K keys on random and tied caches."""
 
 import os
 import subprocess
@@ -45,7 +50,8 @@ CHECK = Path(__file__).with_name("glm53") / "check_layer.py"
 TOPK = Path(__file__).with_name("glm53") / "check_topk.py"
 NEXTN = Path(__file__).with_name("glm53") / "check_nextn.py"
 MXFP4 = Path(__file__).with_name("glm53") / "check_mxfp4.py"
-# the widths the spec builds at each TP size
+# the widths the spec builds at each TP size for decode and MTP4 (TP2's MTP widths 8
+# and 12 on A4W4 weights: TestMonoGlm53Tp2WideKernels)
 WIDTHS = {2: "4", 4: "2,4,8,12", 8: "2,4,8,12,16"}
 # The PR test (MONO_CI_QUICK_KERNELS=1) checks every TP size at its first and last
 # width (2 and 12 at TP4, 2 and 16 at TP8: each side of the paired launch, S >= 4);
@@ -198,6 +204,78 @@ class TestMonoGlm53Kernels(CustomTestCase):
 
     def test_mxfp4_nextn_launches_equal_the_plain_ones_on_their_entry(self):
         self._check("--mxfp4", script=NEXTN)
+
+
+@unittest.skipIf(_gfx950_gpus() < 2, "needs 2 gfx950 GPUs")
+class TestMonoGlm53Tp2WideKernels(CustomTestCase):
+    def _check(self, script, width, rowset, *args):
+        cmd = [
+            sys.executable,
+            "-m",
+            "torch.distributed.run",
+            "--nproc-per-node=2",
+            "--master-port=29632",
+            str(script),
+            "--rows",
+            str(width),
+            "--rowsets",
+            rowset,
+            "--kv",
+            "fp8",
+            *args,
+        ]
+        result = subprocess.run(
+            cmd,
+            env={**os.environ, "HSA_DISABLE_COREDUMP_ON_EXCEPTION": "1"},
+            timeout=3600,
+        )
+        self.assertEqual(
+            result.returncode, 0, f"{script.name} w{width} {rowset} {' '.join(args)}"
+        )
+
+    def test_wide_verify_chains_write_only_live_rows_and_replay(self):
+        for width, rowset in ((8, "v4,v6p2"), (12, "v4,v6,v6p6")):
+            with self.subTest(width=width, rowset=rowset):
+                self._check(
+                    CHECK,
+                    width,
+                    rowset,
+                    "--kind",
+                    "full",
+                    "--launches",
+                    "7",
+                    "--mxfp4",
+                    "--writes",
+                    "--check-tags",
+                    "--replays",
+                    "5",
+                )
+
+    def test_the_wide_moe_matches_aiter(self):
+        for width, rowset in ((8, "v6p2"), (12, "v6")):
+            with self.subTest(width=width):
+                self._check(MXFP4, width, rowset, "--kind", "index")
+
+    def test_packed_slots_with_repeated_experts_match_aiter(self):
+        for width, rowset in ((8, "v4,v6p2"), (12, "v6")):
+            with self.subTest(width=width, rowset=rowset):
+                self._check(
+                    MXFP4, width, rowset, "--kind", "shared", "--similar", "0.05"
+                )
+
+    def test_exact_topk_for_wide_verify_chains(self):
+        for width, rowset in ((8, "v4,v6p2"), (12, "v4,v6")):
+            with self.subTest(width=width, rowset=rowset):
+                self._check(
+                    TOPK,
+                    width,
+                    rowset,
+                    "--pos",
+                    "8447,100351",
+                    "--caches",
+                    "random,ties",
+                    "--mxfp4",
+                )
 
 
 if __name__ == "__main__":

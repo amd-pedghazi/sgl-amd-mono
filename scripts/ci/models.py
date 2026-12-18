@@ -14,9 +14,10 @@ An entry's fields, and the check each feeds:
 * ``recipe`` (a module under ``test/e2e`` and its argument list; or ``env`` /
   ``args`` given here) and ``paths`` (the checkpoints on the CI nodes): the server
   of server-startup, server-speed and server-accuracy;
-* ``e2e_tests``: server-tests;
+* ``e2e_tests`` and ``server_tests_timeout`` (seconds, 6 h if unset): server-tests;
 * ``concurrency`` and ``gate_concurrency``: server-speed;
-* ``evals``: server-accuracy.
+* ``evals`` and ``eval_args`` ({benchmark: extra sgl-eval arguments}):
+  server-accuracy.
 
 An entry without a checkpoint on the CI nodes, or on a GPU the nodes do not
 have, still runs its kernel tests; the report names what it could not run.
@@ -170,6 +171,12 @@ def evals_for(model: dict, run: str, extra: bool = False):
     return [e for e in PR_EVALS + (EXTRA_EVALS if extra else []) if e in names]
 
 
+def eval_args(model: dict, name: str):
+    """The sgl-eval arguments of benchmark ``name`` for ``model``: the
+    benchmark's own, then the model's ``eval_args`` for it."""
+    return EVALS[name]["args"] + model.get("eval_args", {}).get(name, [])
+
+
 # One-sided significance level of the GSM8K test.
 ALPHA = 0.05
 
@@ -185,6 +192,28 @@ PERF_LOSS = 0.05
 GAIN_TYPES = ("Perf", "Feat")
 
 MODELS = {
+    "ergo": {
+        "name": "Amazon Ergo",
+        "packages": ["ergo"],
+        "tp": 8,
+        "paths": {
+            "ERGO_MODEL_PATH": f"{HF}/Amazon-FMR/Ergo",
+            "ERGO_DRAFT_MODEL_PATH": f"{HF}/Amazon-FMR/Ergo-dspark",
+        },
+        "recipe": ("ergo_server", "ARGS"),
+        "kernel_tests": [
+            "test/kernels/test_ergo_kernels.py",
+            "test/kernels/test_ergo_swa_draft_kernels.py",
+            "test/kernels/test_ergo_global_attn_kernels.py",
+        ],
+        "e2e_tests": ["test/e2e/test_ergo_server.py"],
+        "microbench": [
+            "torchrun --nproc-per-node 8 test/kernels/ergo/check_layer.py --widths 7 14 --bench 32 --front --rope --kv 1"
+        ],
+        "evals": TEXT_EVALS,
+        "concurrency": [1, 2, 3],
+        "gate_concurrency": [1, 2],
+    },
     "deepseek_v41": {
         "name": "DeepSeek-V4.1-Flash",
         # Phase 1 of the nightly
@@ -315,10 +344,11 @@ MODELS = {
         "tp": 2,
         "paths": {"GLM_53_MODEL_PATH": f"{HF}/amd/GLM-5.3-Quark-MXFP4-AttnFP8"},
         "recipe": ("glm53_server", "TP2_ARGS"),
-        # test_glm53_kernels.py, its TP2 cases included, runs under glm53; the
-        # serving test's recipe is TP8
+        # test_glm53_kernels.py, its TP2 cases included, runs under glm53.
         "kernel_tests": [],
-        "e2e_tests": [],
+        # The recipe serves without MTP; the serving test launches its own MTP4 and
+        # MTP6 servers (glm53_tp2_mtp_server.py) for the verify steps of up to 12 rows
+        "e2e_tests": ["test/e2e/test_glm53_tp2_mtp_server.py"],
         "microbench": [
             "torchrun --nproc-per-node 2 test/kernels/glm53/time_layers.py --kind model --rows 4 --mxfp4"
         ],
@@ -473,6 +503,9 @@ MODELS = {
         ],
         "microbench": [],
         "evals": TEXT_EVALS,
+        # GSM8K with thinking off: with it on and greedy decoding, a fifth of
+        # the answers repeat one sentence until max tokens, all of them wrong
+        "eval_args": {"gsm8k": ["--chat-template-kwarg", "enable_thinking=false"]},
         # EAGLE verify steps of 4 rows a request: 8 requests fill the 32-row width
         "concurrency": [1, 2, 4, 8],
         "gate_concurrency": [1, 8],
@@ -513,6 +546,9 @@ MODELS = {
         "recipe": ("qwen38_flash_next_server", "ARGS"),
         "kernel_tests": ["test/kernels/test_qwen38_flash_next_launches.py"],
         "e2e_tests": ["test/e2e/test_qwen38_flash_next_server.py"],
+        # about 1.7x a healthy run of the whole file in the CI, each server compiling
+        # its launches cold
+        "server_tests_timeout": 180 * 60,
         "microbench": [],
         "evals": TEXT_EVALS,
         # NEXTN verify steps of 4 rows a request, up to 8 requests
@@ -543,7 +579,8 @@ MODELS = {
         "weekly": True,
         "packages": ["muse_spark"],
         "tp": 8,
-        # no serving recipe under test/e2e yet
+        # no checkpoint staged; the one recipe, the opt-in TLX implementation's
+        # (test/e2e/muse_spark_tlx_server.py), is run by hand
         "paths": {},
         "kernel_tests": [
             "test/kernels/test_muse_spark_k1.py",
@@ -555,6 +592,9 @@ MODELS = {
             "test/kernels/test_muse_spark_dattn.py",
             "test/kernels/test_muse_spark_dhalf.py",
             "test/kernels/test_muse_spark_dmlp.py",
+            # the TLX decode layer launch: against SGLang's ops, graph replay, fail-stop
+            "test/kernels/test_muse_spark_tlx_layer.py",
+            "test/kernels/test_muse_spark_tlx_fault.py",
         ],
         "e2e_tests": [],
         "microbench": [],

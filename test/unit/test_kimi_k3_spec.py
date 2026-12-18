@@ -35,6 +35,61 @@ K3 = SimpleNamespace(
 )
 
 
+def test_plain_decode_does_not_pack_k1_weights(monkeypatch):
+    from sglang.srt import runtime_context
+
+    from sgl_amd_mono.kimi_k3.gfx950 import k1
+
+    monkeypatch.setattr(
+        runtime_context, "get_spec", lambda: SimpleNamespace(speculative_algorithm=None)
+    )
+    attn = SimpleNamespace(qkv_conv1d=object())
+    assert k1.build(SimpleNamespace(self_attn=attn), 1, 1) is None
+    assert not hasattr(attn, "_sgl_amd_mono_k1_tiled")
+
+
+@pytest.mark.parametrize(
+    "k1, state, mla, fold",
+    [
+        (None, None, None, False),
+        (1, None, None, False),
+        (1, {}, None, True),
+        (None, None, 1, True),
+    ],
+)
+def test_dense_prefix_only_folds_for_a_launch_that_needs_a_written_stream(
+    monkeypatch, k1, state, mla, fold
+):
+    import sys
+
+    import torch
+
+    # Exercise the hand-off without importing SGLang's server and vision stack.
+    owed = object()
+    batch = SimpleNamespace(pending=owed)
+    written = torch.tensor([7.0])
+
+    def finish(out, forward_batch):
+        assert out is owed and forward_batch.pending is owed
+        forward_batch.pending = None
+        return written
+
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.layers.layer_boundary.residual.batch",
+        SimpleNamespace(fold=finish, set_written=None),
+    )
+    model = k3._Built.__new__(k3._Built)
+    model.backbone = SimpleNamespace(layers=[lambda **kw: owed])
+    model._positions = None
+    model._plan = SimpleNamespace(key=SimpleNamespace(rows=1))
+    model._by_width = {1: {1: SimpleNamespace(k1=k1, mla=mla)}}
+    model._k1_state = state
+    out = model._layer(0, None, batch, None)
+    assert out is (written if fold else owed)
+    assert batch.pending is (None if fold else owed)
+
+
 def test_the_forward_covers_every_moe_layer():
     # the dense layer 0 keeps the model's own forward; every other layer is a
     # MoE layer and takes the launch

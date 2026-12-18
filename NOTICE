@@ -51,3 +51,8 @@ at 7ba343d8: the DeepSeek-V4.1 gfx950 assembly kernel generators and their FFN-h
 and all-reduce host runners under sgl_amd_mono/deepseek_v41/asm/. Each adapted file
 names its origin in its header. These portions are distributed under the Apache
 License 2.0.
+
+The Ergo layer, stages, layout and reference check are adapted from
+vllm-project/vllm at 2573ec592e42ee0999a422a3b504ed876be29a96,
+Copyright contributors to the vLLM project, under the Apache License 2.0.
+Each adapted file names the corresponding source path in its header.

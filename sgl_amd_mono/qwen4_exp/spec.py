@@ -99,8 +99,9 @@ def _build(model, hf_config, ctx):
     return spec.build(model, hf_config, ctx)
 
 
-# SGLang routes both models by these limits; test_qwen4_35b_a3b_spec checks they agree
-SPEC = MonoSpec(
+# SGLang routes both models by these limits; test_qwen4_35b_a3b_spec checks they agree.
+# The Flash-Next spec class narrows the widths for a block-FP8 checkpoint.
+SPEC = q38._FlashNextMonoSpec(
     name="qwen4_exp_family",
     devices=q38.SPEC.devices,
     features=q38.SPEC.features | a3b.SPEC.features,

@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Host-side packing and pointer tables of the Qwen3.8-Flash-Next launches.
 
-The MXFP4 experts and the FP8 attention / GDN projections are SGLang's own params
-(AITER layouts), read in place; only the small bf16 tensors SGLang does not keep in
+The experts and attention / GDN projections are SGLang's own params, read in
+place; only the small bf16 tensors SGLang does not keep in
 the kernel's tile layout (hyper-connection mixers, router, PLE, MTP input fusion)
 are packed here. Plain torch: the kernel module does not import it, so it stays out
 of the kernels' cache key."""
@@ -79,9 +79,7 @@ def pack_hc(lw, name):
 
 
 def pack_gdn_layer(lw, moe, proj):
-    """A GDN layer's views. moe / proj: SGLang's FusedMoE params / FP8 projection
-    params {"ip", "out", "ba": (weight, scale)} of the layer (AITER layouts, read in
-    place)."""
+    """A GDN layer's views; projection scales are None for BF16."""
     a = "linear_attn."
     (ip, ip_s), (out, out_s), (ba, ba_s) = proj["ip"], proj["out"], proj["ba"]
     return {
@@ -95,8 +93,6 @@ def pack_gdn_layer(lw, moe, proj):
         "norm_w": lw[a + "norm.weight"].float().contiguous(),
         "out": out,
         "out_s": out_s,
-        # b/a rows stay row-major FP8 (the GDN core dots them with the per-token FP8
-        # activation)
         "ba": ba,
         "ba_s": ba_s,
         "router": pack_router(lw),
@@ -118,14 +114,15 @@ def gdn_ptr_row(t, conv_state, ssm_state):
     row[LY.P_CONV_STATE] = conv_state.data_ptr()
     row[LY.P_SSM_STATE] = ssm_state.data_ptr()
     row[LY.P_BA] = t["ba"].data_ptr()
-    row[LY.P_IP_S] = t["ip_s"].data_ptr()
-    row[LY.P_OUT_S] = t["out_s"].data_ptr()
-    row[LY.P_BA_S] = t["ba_s"].data_ptr()
+    if t["ip_s"] is not None:
+        row[LY.P_IP_S] = t["ip_s"].data_ptr()
+        row[LY.P_OUT_S] = t["out_s"].data_ptr()
+        row[LY.P_BA_S] = t["ba_s"].data_ptr()
     return row
 
 
 def pack_qsa_layer(lw, moe, proj):
-    """A QSA layer's views. proj: SGLang's FP8 params {"qp": qkv_proj, "qp2":
+    """A QSA layer's views. proj: SGLang's params {"qp": qkv_proj, "qp2":
     indexer.index_qk_proj, "out": o_proj} as (weight, scale)."""
     a = "self_attn."
     (qp, qp_s), (qp2, qp2_s), (out, out_s) = proj["qp"], proj["qp2"], proj["out"]
@@ -164,7 +161,7 @@ def _common_rows(row, t):
     row[LY.P_DN_S] = t["moe"]["dn_s"].data_ptr()
 
 
-def qsa_ptr_row(t, k_buf, v_buf, ring, comp):
+def qsa_ptr_row(t, k_buf, v_buf, ring, comp, *, rp_store):
     """Pointer table row of a QSA layer (and its KV / index-ring / compressed
     buffers)."""
     for b in (k_buf, v_buf):  # addressed with 64-bit pointers (any pool size)
@@ -177,10 +174,11 @@ def qsa_ptr_row(t, k_buf, v_buf, ring, comp):
     _common_rows(row, t)
     row[LY.P_IP] = t["qp"].data_ptr()
     row[LY.P_OUT] = t["out"].data_ptr()
-    row[LY.P_IP_S] = t["qp_s"].data_ptr()
     row[LY.P_IP2] = t["qp2"].data_ptr()
-    row[LY.P_IP2_S] = t["qp2_s"].data_ptr()
-    row[LY.P_OUT_S] = t["out_s"].data_ptr()
+    if t["qp_s"] is not None:
+        row[LY.P_IP_S] = t["qp_s"].data_ptr()
+        row[LY.P_IP2_S] = t["qp2_s"].data_ptr()
+        row[LY.P_OUT_S] = t["out_s"].data_ptr()
     row[LY.P_QNORM] = t["qnorm"].data_ptr()
     row[LY.P_KNORM] = t["knorm"].data_ptr()
     row[LY.P_IQNORM] = t["iqnorm"].data_ptr()
@@ -189,6 +187,7 @@ def qsa_ptr_row(t, k_buf, v_buf, ring, comp):
     row[LY.P_VBUF] = v_buf.data_ptr()
     row[LY.P_RING] = ring.data_ptr()
     row[LY.P_COMP] = comp.data_ptr()
+    row[LY.P_RP_STORE] = int(rp_store)
     return row
 
 
@@ -247,8 +246,7 @@ def add_ple_ptrs(row, t, state):
 
 
 def pack_mtp(lw, moe, proj):
-    """MTP draft head: QSA layer 0 (FP8 projections, MXFP4 routed + shared experts),
-    input fusion, final mixer."""
+    """MTP draft head: QSA layer 0, input fusion, final mixer."""
     p = "layers.0."
     a = p + "self_attn."
     (qp, qp_s), (qp2, qp2_s), (out, out_s) = proj["qp"], proj["qp2"], proj["out"]
@@ -290,7 +288,7 @@ def pack_mtp(lw, moe, proj):
 def mtp_rows(m, k_buf, v_buf, ring, comp, grow):
     """Pointer rows of a draft launch: [QSA layer row, global row (+ fusion
     pointers), final-mixer row]."""
-    row = qsa_ptr_row(m["layer"], k_buf, v_buf, ring, comp)
+    row = qsa_ptr_row(m["layer"], k_buf, v_buf, ring, comp, rp_store=True)
     grow[LY.G_MTP_PE] = m["pe"].data_ptr()
     grow[LY.G_MTP_PH] = m["ph"].data_ptr()
     grow[LY.G_MTP_FCE] = m["fce"].data_ptr()
@@ -315,10 +313,15 @@ def unshuffle16(w):
     )
 
 
-def unshuffle_moe_expert(m, e):
+def unshuffle_moe_expert(m, e, *, block_fp8=False):
     """Expert e of the AITER-layout MoE params back to the checkpoint layout, real
-    rows / K only: -> (gate [640, 1280], up [640, 1280], down [2560, 320],
-    gate_s [640, 80], up_s [640, 80], down_s [2560, 20])."""
+    rows / K only: -> (gate, up, down, gate_scales, up_scales, down_scales).
+    Weight elements are bytes in both formats; scales keep their loaded dtype."""
+    if block_fp8:
+        gu = unshuffle16(m["gu"][e])
+        dn = unshuffle16(m["dn"][e])
+        gs, us = m["gu_s"][e].chunk(2)
+        return *gu.chunk(2), dn, gs, us, m["dn_s"][e]
     I, IP = LY.MOE_INTER, LY.MOE_INTER_PAD
 
     def s_un(s):

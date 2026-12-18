@@ -31,6 +31,7 @@ from typing import Optional
 import torch
 
 from sgl_amd_mono.common import guard
+from sgl_amd_mono.common.peer import PeerBuffer
 
 from . import layout as LY
 from . import packing
@@ -86,6 +87,7 @@ SGLANG_READS = {
         "is_draft_extend_v2",
         "is_decode",
     ),
+    "srt/speculative/eagle_info.py": ("num_accept_tokens", "num_front_tokens"),
 }
 
 # eager steps' tables kept besides the captured ones (eager steps of new tensors
@@ -127,11 +129,12 @@ PLE_LAUNCH = 1  # the launch whose first layer (1) carries the PLE
 class _Base:
     """The buffers both runners share: scratch mailboxes, the epoch, the tables."""
 
-    def __init__(self, device, eos_token_id: int, fault):
+    def __init__(self, device, eos_token_id: int, fault, block_fp8: bool):
         ensure_writable_flydsl_cache()
         self.device = device
         self.eos_token_id = int(eos_token_id)
         self.fault_site, self.fault_after = fault or (0, 0)
+        self.block_fp8 = block_fp8
         self.epoch = torch.zeros(guard.GUARD_WORDS, dtype=torch.int32, device=device)
         self._kernels: dict = {}  # MonoBuild -> launcher
         self._tables: dict = {}  # step tensors -> (tables, keys)
@@ -185,6 +188,7 @@ class _Base:
             eos_token_id=self.eos_token_id,
             fault_site=self.fault_site,
             fault_after=self.fault_after,
+            block_fp8=self.block_fp8,
             **kw,
         )
 
@@ -274,8 +278,9 @@ class VerifyRunner(_Base):
         eos_token_id: int,
         device,
         fault=None,
+        block_fp8: bool = False,
     ):
-        super().__init__(device, eos_token_id, fault)
+        super().__init__(device, eos_token_id, fault, block_fp8)
         self.kinds, self.layers, self.final, self.ngram = kinds, layers, final, ngram
         self.embed_w = embed_w
         self.cos_sin = cos_sin  # () -> SGLang's bf16 RoPE table (a cached cast)
@@ -288,7 +293,10 @@ class VerifyRunner(_Base):
             LY.scratch_layout(4 + 2, r * self.L, r)[1]
             for r in range(1, self.max_reqs + 1)
         )
-        self.scratch = torch.zeros(nbytes // 4, dtype=torch.int32, device=device)
+        # the hand-off mailboxes, uncached (a zeroed one-rank peer buffer): a consumer
+        # reads a line at its home memory, not through the producer XCD's L2
+        self._scratch = PeerBuffer(nbytes, None, 0, 1, device)
+        self.scratch = self._scratch.bytes.view(torch.int32)
         bf16 = dict(dtype=torch.bfloat16, device=device)
         self.h_bufs = [torch.empty(S, HC_DIM, **bf16) for _ in range(2)]
         self.ssq_bufs = [
@@ -487,13 +495,20 @@ class VerifyRunner(_Base):
         frow[LY.P_HCA_UP] = self.final["up"].data_ptr()
         frow[LY.P_HCA_INJ] = last["hca"]["inj"].data_ptr()  # its combine gate is unused
         iconv = issm_row = ple_ist_row = ssm_bf16 = None
+        rp_layer = max(i for i, k in enumerate(self.kinds) if k == "qsa")
         tables = []
         for li, (_, layer_ids) in enumerate(self.plans):
             rows = []
             for layer_id in layer_ids:
                 t = self.layers[layer_id]
                 if self.kinds[layer_id] == "qsa":
-                    rows.append(packing.qsa_ptr_row(t, *_qsa_buffers(kvp, layer_id)))
+                    rows.append(
+                        packing.qsa_ptr_row(
+                            t,
+                            *_qsa_buffers(kvp, layer_id),
+                            rp_store=layer_id == rp_layer,
+                        )
+                    )
                     continue
                 cache = gdn_cache(kvp, layer_id)
                 conv, ssm = cache.conv[0], cache.temporal
@@ -578,8 +593,9 @@ class DraftRunner(_Base):
         eos_token_id: int,
         device,
         fault=None,
+        block_fp8: bool = False,
     ):
-        super().__init__(device, eos_token_id, fault)
+        super().__init__(device, eos_token_id, fault, block_fp8)
         self.views, self.embed_w, self.cos_sin = views, embed_w, cos_sin
         self.layer_id = layer_id
         self.L_ext, self.max_reqs = int(ntok_extend), int(max_reqs)
@@ -589,7 +605,10 @@ class DraftRunner(_Base):
             for r in range(1, self.max_reqs + 1)
             for t in (1, self.L_ext)
         )
-        self.scratch = torch.zeros(nbytes // 4, dtype=torch.int32, device=device)
+        # the hand-off mailboxes, uncached (a zeroed one-rank peer buffer): a consumer
+        # reads a line at its home memory, not through the producer XCD's L2
+        self._scratch = PeerBuffer(nbytes, None, 0, 1, device)
+        self.scratch = self._scratch.bytes.view(torch.int32)
         bf16 = dict(dtype=torch.bfloat16, device=device)
         self.x_buf = torch.empty(S, HIDDEN, **bf16)
         # draft step i + 1 reads step i's output: a step writes the buffer its
@@ -606,7 +625,7 @@ class DraftRunner(_Base):
         # a QSA-only launch reads no mamba slot
         self.mamba_map = torch.zeros(4096, dtype=torch.int32, device=device)
 
-    def prepare_step(self, fb, hidden_states: torch.Tensor):
+    def prepare_step(self, fb, hidden_states: torch.Tensor, mtp_state=None):
         from sglang.srt.model_executor.forward_context import (
             get_req_to_token_pool,
             get_token_to_kv_pool,
@@ -615,6 +634,24 @@ class DraftRunner(_Base):
         rtp, kvp = get_req_to_token_pool(), get_token_to_kv_pool()
         R, S = int(fb.batch_size), int(fb.input_ids.numel())
         cos = self.cos_sin()
+        accept = None
+        if mtp_state is not None and fb.forward_mode.is_draft_extend_v2():
+            spec = fb.spec_info
+            accept = spec.num_accept_tokens
+            if (
+                spec.num_front_tokens != 0
+                or accept is None
+                or accept.dtype != torch.int32
+                or accept.shape != (R,)
+                or not accept.is_contiguous()
+            ):
+                raise ValueError(
+                    "QSA draft extend needs zero front tokens and one int32 accept count per request"
+                )
+        state_ptrs = (
+            tuple(t.data_ptr() for t in mtp_state) if mtp_state is not None else (0, 0)
+        )
+        accept_ptr = accept.data_ptr() if accept is not None else 0
         key = (
             R,
             S,
@@ -624,6 +661,8 @@ class DraftRunner(_Base):
             fb.seq_lens.data_ptr(),
             hidden_states.data_ptr(),
             cos.data_ptr(),
+            *state_ptrs,
+            accept_ptr,
         )
         got = self._cached(key)
         if got is not None:
@@ -649,6 +688,22 @@ class DraftRunner(_Base):
         g[LY.G_MTP_HIN] = hidden_states.data_ptr()
         g[LY.G_FIN_OUT] = self.x_buf.data_ptr()
         g[LY.G_HOUT_SSQ] = self.ssq_buf.data_ptr()
+        g[LY.G_MTP_INDICES], g[LY.G_MTP_CAPTURED_LEN] = state_ptrs
+        g[LY.G_MTP_ACCEPT] = accept_ptr
+        mtp_index_stride = 0
+        if mtp_state is not None:
+            indices, captured_len = mtp_state
+            mtp_index_stride = indices.shape[-1]
+            slots = rtp.req_to_token.shape[0] + 1
+            if (
+                indices.shape != (1, slots, LY.MTP_INDEX_WIDTH + self.L_ext)
+                or captured_len.shape != (1, slots)
+                or indices.dtype != torch.int32
+                or captured_len.dtype != torch.int32
+                or not indices.is_contiguous()
+                or not captured_len.is_contiguous()
+            ):
+                raise ValueError("unsupported SGLang shared QSA draft index layout")
         rows = packing.mtp_rows(self.views, *_qsa_buffers(kvp, self.layer_id), g)
         pos = fb.positions
         build = self._build_key(
@@ -660,17 +715,18 @@ class DraftRunner(_Base):
             final_mix=True,
             first_src="mtp",
             ring=ring_width(kvp),
+            mtp_index_stride=mtp_index_stride,
         )
         return self._keep(key, (self._upload(rows), build))
 
-    def launch(self, fb, hidden_states: torch.Tensor):
+    def launch(self, fb, hidden_states: torch.Tensor, mtp_state=None):
         """A draft step -> (the draft mixer's output x [S, HIDDEN], the
         hyper-connection hidden states [S, HC_DIM])."""
         S = int(fb.input_ids.numel())
         if not any(_overlaps(b, hidden_states) for b in self.hc_bufs):
             self.hin_buf[:S].copy_(hidden_states)
             hidden_states = self.hin_buf[:S]
-        table, build = self.prepare_step(fb, hidden_states)
+        table, build = self.prepare_step(fb, hidden_states, mtp_state)
         hc = self.hc_bufs[1 if _overlaps(self.hc_bufs[0], hidden_states) else 0]
         self.ids_buf[:S].copy_(fb.input_ids.view(-1))
         self.kernel(build)(

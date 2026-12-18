@@ -57,13 +57,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from models import (  # noqa: E402
     CHECKS,
     COMMON_KERNEL_TESTS,
-    EVALS,
     GPU,
     ISL,
     MODELS,
     OSL,
     PROMPTS_PER_SLOT,
     RANGE_RATIO,
+    eval_args,
     evals_for,
 )
 from report import (  # noqa: E402
@@ -616,12 +616,12 @@ class Run:
     def evals(self, side, threads, names):
         res = self.result["accuracy"].setdefault(side, {})
         for name in names:
-            spec = EVALS[name]
             log_name = f"server-accuracy-{side}-{name}"
             out = self.logs / log_name
             cmd = (
                 f"sgl-eval run {name} --base-url http://127.0.0.1:{PORT}/v1 "
-                f"--num-threads {threads} --out-dir {out} " + " ".join(spec["args"])
+                f"--num-threads {threads} --out-dir {out} "
+                + shlex.join(eval_args(self.m, name))
             )
             if NUM_EXAMPLES:
                 cmd += f" --num-examples {NUM_EXAMPLES}"
@@ -684,10 +684,16 @@ class Run:
         """The monokernel-off reference of benchmark ``name`` (or "perf") for this
         model and server recipe: the latest weekly run's off-side result. The
         weekly run writes it, the PR test and the nightly read it. None on a trial
-        run (MONO_CI_NUM_EXAMPLES): its few examples neither read nor write it."""
+        run (MONO_CI_NUM_EXAMPLES): its few examples neither read nor write it.
+        For a benchmark the model has ``eval_args`` for, all of the benchmark's
+        sgl-eval arguments are part of the key: a reference measured with others
+        is not read."""
         if NUM_EXAMPLES:
             return None
-        recipe = hashlib.sha256(json.dumps(self.recipe()).encode()).hexdigest()[:16]
+        key = self.recipe()
+        if self.m.get("eval_args", {}).get(name):
+            key = [key, eval_args(self.m, name)]
+        recipe = hashlib.sha256(json.dumps(key).encode()).hexdigest()[:16]
         return (
             Path(self.args.cache)
             / "monokernel_off_ref"
@@ -941,7 +947,7 @@ class Run:
         self.pytest(
             "server-tests",
             self.m["e2e_tests"],
-            6 * 3600,
+            self.m.get("server_tests_timeout", 6 * 3600),
             first_failure=self.args.mode == "pr",
         )
         return tests_result(self.result, "server-tests")
