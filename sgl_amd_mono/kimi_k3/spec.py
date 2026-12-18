@@ -92,11 +92,21 @@ K2_OPT = os.environ.get("SGLANG_AMD_MONO_K3_K2_OPT")
 MLA_PRE = os.environ.get("SGLANG_AMD_MONO_K3_MLA_PRE", "1") == "1"
 # SGLANG_AMD_MONO_K3_K1=0 builds no K1: every KDA layer keeps SGLang's attention.
 K1 = os.environ.get("SGLANG_AMD_MONO_K3_K1", "1") == "1"
-# opt-in (SGLANG_AMD_MONO_K3_TILED=1): the narrow launches read their bf16 weights from copies laid
-# out in MFMA operand tiles, so a wave load is one 1 KB piece (same bits): K1's in_proj (~90 MB a
-# KDA layer) and the MLA front's stage 1-2 weights (~74 MB a DSA layer), about 8 GB per GPU. For
-# concurrency 1: at higher concurrency the KV and Mamba pools need that memory.
-TILED = os.environ.get("SGLANG_AMD_MONO_K3_TILED", "0") == "1"
+# SGLANG_AMD_MONO_K3_TILED=0/1, default on at DCP1 only: the narrow launches read their bf16
+# weights from copies laid out in MFMA operand tiles, so a wave load is one 1 KB piece (same bits):
+# K1's in_proj (~90 MB a KDA layer) and the MLA front's stage 1-2 weights (~74 MB a DSA layer), about
+# 8 GB per GPU. DCP>1 serves high concurrency, where the KV and Mamba pools need that memory.
+_TILED_ENV = os.environ.get("SGLANG_AMD_MONO_K3_TILED")
+
+
+def tiled_enabled() -> bool:
+    from sglang.srt.runtime_context import get_parallel
+
+    if _TILED_ENV is not None:
+        return _TILED_ENV == "1"
+    return get_parallel().attn_dcp_size == 1
+
+
 # SGLANG_AMD_MONO_K3_WIDE=0 keeps only the <=8-row narrow launches.
 WIDE = os.environ.get("SGLANG_AMD_MONO_K3_WIDE", "1") == "1"
 DCP_SIZES = (1, 8)
@@ -161,6 +171,7 @@ SGLANG_READS = {
     ),
     "srt/layers/layer_boundary/residual/batch.py": (
         "final_norm",
+        "fold",
         "set_written",
         "start",
         "written_residual",
@@ -787,9 +798,9 @@ def _build_narrow(model, hf_config, ctx, narrow_widths):
         # K1's conv rows come from its batch, so that is built first.
         batches[rows] = k1_mod.build_batch(layers[rows], device)
         _warmup(runner, layers[rows], rows)
-    if TILED:
+    if tiled_enabled():
         logger.info(
-            "monokernel: SGLANG_AMD_MONO_K3_TILED is on: K1 and the MLA front read tiled "
+            "monokernel: SGLANG_AMD_MONO_K3_TILED is on: narrow launches read tiled "
             "weight copies, %.2f GiB more device memory on rank %d",
             (
                 k1_mod.tiled_copy_bytes(backbone.layers)
@@ -1240,7 +1251,8 @@ def _mla_build(layer, rows: int):
     )
     if qn:
         w["w_kc"] = wkc.transpose(1, 2).contiguous().view(mp.NHQ * mp.KV, mp.QN)
-    if TILED:
+    use_tiled = tiled_enabled()
+    if use_tiled:
         from sgl_amd_mono.kimi_k3.gfx950.stages import wfmt
 
         # one tiled copy a layer, whatever the widths built
@@ -1258,7 +1270,7 @@ def _mla_build(layer, rows: int):
         q_eps=attn.q_a_layernorm.variance_epsilon,
         kv_eps=attn.kv_a_layernorm.variance_epsilon,
         write_idx=(layer.prev_valid_blocks if layer.is_block_write_layer else -1),
-        tiled=TILED,
+        tiled=use_tiled,
     )
     return (key, w)
 
@@ -1559,18 +1571,29 @@ class _Built:
 
     def _layer(self, i, hidden, forward_batch, zero_allocator):
         """One layer: the launch where it is covered, else the model's own."""
-        from sglang.srt.layers.layer_boundary.residual.batch import set_written
+        from sglang.srt.layers.layer_boundary.residual.batch import fold, set_written
 
         layer = self.backbone.layers[i]
-        packed = self._by_width[self._plan.key.rows].get(i)
+        by_layer = self._by_width[self._plan.key.rows]
+        packed = by_layer.get(i)
         if packed is None:  # the dense prefix keeps the model's forward
-            return layer(
+            out = layer(
                 positions=self._positions,
                 hidden_states=hidden,
                 forward_batch=forward_batch,
                 zero_allocator=zero_allocator,
                 capture_gathered=None,
             )
+            # Only a launch replacing attn_boundary.prepare needs the prefix
+            # folded here. Stock attention consumes the owed output itself.
+            if not isinstance(out, torch.Tensor):
+                front = by_layer.get(i + 1)
+                if front is not None and (
+                    front.mla is not None
+                    or (front.k1 is not None and self._k1_state is not None)
+                ):
+                    out = fold(out, forward_batch)
+            return out
         bank = self.backbone.attn_bank.current
         core = self._core(layer, packed, hidden, bank, forward_batch, zero_allocator)
         out = _launch(self.runner, packed, bank, core, forward_batch)

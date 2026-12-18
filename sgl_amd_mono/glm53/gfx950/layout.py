@@ -173,9 +173,19 @@ def dn_tile(samples: int, expert_mxfp4: bool = False) -> int:
 
 
 def sparse_keys_per_task(samples: int, heads: int = WAVES) -> int:
-    """Use narrower sparse tiles when samples or attention heads fill LDS."""
+    """Use narrower sparse tiles for TP2 launches staging all heads in LDS."""
 
-    return 32 if heads > 2 * WAVES else 64
+    return 32 if heads > 2 * WAVES and samples <= 4 else 64
+
+
+def sparse_heads_per_task(samples: int, heads: int) -> int:
+    """At wide TP2, share the cached keys across both halves of the MFMA tile."""
+    return 2 * WAVES if samples > 4 and heads == 4 * WAVES else WAVES
+
+
+def uv_tiles_per_task(samples: int, heads: int) -> int:
+    """At wide TP2, merge a head's split results once for all its output tiles."""
+    return V_DIM // UV_TILE if samples > 4 and heads == 4 * WAVES else 1
 
 
 def sample_wave_batches(samples: int) -> int:
@@ -432,10 +442,13 @@ def stage_tasks(
         (
             "split",
             samples
-            * (heads // WAVES)
+            * (heads // sparse_heads_per_task(samples, heads))
             * (sparse_attention_topk // sparse_keys_per_task(samples, heads)),
         ),
-        ("uv", samples * (heads * V_DIM // UV_TILE)),
+        (
+            "uv",
+            samples * heads * (V_DIM // UV_TILE) // uv_tiles_per_task(samples, heads),
+        ),
         ("o", N_ROW_TILES),
         ("router", samples * N_ROUTER),
         (

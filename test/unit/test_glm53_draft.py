@@ -495,10 +495,11 @@ BUILDS = [
     (8, _routed(7), 7, [8, 16], [2, 4]),
     (4, _routed(7), 7, [8], [2, 4]),
     # TP2 builds width 4 only
-    (2, (4, 8), 4, [4], [4]),
-    (2, (2, 4, 6, 8), 2, [4], [4]),
-    # 3 draft tokens: no routed extend (3, 6) fits a TP2 width, so no extend launch
-    (2, (3, 6), 3, [], [4]),
+    (2, _routed(4), 4, [4], [4]),
+    (2, _routed(2), 2, [4], [4]),
+    # No exact width for these draft extends, even when the target verifies them.
+    (2, _routed(3), 3, [], [4]),
+    (2, _routed(6), 6, [], [4]),
 ]
 
 
@@ -620,15 +621,12 @@ def test_the_build_runs_the_nextn_launches_and_installs_the_wrapper(
     assert "run the NextN launches, routed by the spec's wrapper" in caplog.text
     # every draft extend of whole requests runs a built launch or SGLang's path
     draft.extend_rows = tokens
-    for R in range(1, 16 // tokens + 1):
+    for R in range(1, 16 // tokens + 2):
         rows = R * tokens
         kind = draft._kind(_step("DRAFT_EXTEND_V2", R, rows))
         # an extend runs at the next kernel width of its rows, if that was built
-        width = glm53._width(rows)
-        if rows <= max(extend, default=0) and width in extend:
-            assert kind == ("index", width) and kind in draft.ops
-        else:
-            assert kind is None
+        width = glm53._width(rows) if rows <= max(extend, default=0) else None
+        assert kind == (("index", width) if width in extend else None)
 
 
 # ------------------------------------------------------------- draft check metrics
@@ -782,7 +780,7 @@ def _interpreted_tables(W, S, with_seed):
     return differ, control, check.seed_mismatch(a, out, S)
 
 
-@pytest.mark.parametrize("W, S", [(2, 1), (4, 3), (4, 4), (8, 5)])
+@pytest.mark.parametrize("W, S", [(2, 1), (4, 3), (4, 4), (8, 5), (12, 11), (16, 16)])
 @pytest.mark.parametrize("with_seed", [False, True], ids=["positions", "seed"])
 def test_the_step_tables_equal_the_torch_ops(W, S, with_seed):
     differ, control, seed_bad = triton_interpreter.run(

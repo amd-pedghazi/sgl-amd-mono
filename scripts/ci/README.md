@@ -304,7 +304,8 @@ these sides:
   when the job measures `server-speed`;
 - **on**: the PR (main in the nightly and weekly), monokernels on;
 - **off**: the same build, monokernels off (SGLang's own path). It does not
-  depend on the package, so the weekly run's off result for the model's recipe is
+  depend on the package, so the weekly run's off result for the model's recipe
+  (and the model's `eval_args` for the benchmark, if any) is
   kept as the **monokernel-off reference** (`monokernel_off_ref`): the PR test and
   the nightly compare their on scores against it until the next weekly run. The PR
   test and the nightly run the off side themselves only when the reference has

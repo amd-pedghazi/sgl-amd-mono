@@ -59,6 +59,11 @@ VL = SimpleNamespace(
     architectures=[TARGET],
     quantization_config={"quant_method": "quark"},
 )
+FP8_QUANT = {
+    "quant_method": "fp8",
+    "activation_scheme": "dynamic",
+    "weight_block_size": [128, 128],
+}
 # the NEXTN recipe's server arguments the spec reads
 CFG = SimpleNamespace(context_length=None)
 
@@ -103,7 +108,7 @@ def test_the_draft_spec_declares_the_drafts_own_backend():
 
 
 # ---------------------------------------------------------------- draft steps
-SHARES_MTP_SPARSE_INDICES = mtp._shares_mtp_sparse_indices
+MTP_SPARSE_INDICES = mtp._mtp_sparse_indices
 
 
 @pytest.fixture(autouse=True)
@@ -111,19 +116,22 @@ def _qsa_steps(monkeypatch):
     """Draft steps run on the draft's QSA backend with index sharing off, as on a
     server."""
     monkeypatch.setattr(mtp, "_step_backend", lambda: "qsa")
-    monkeypatch.setattr(mtp, "_shares_mtp_sparse_indices", lambda: False)
+    monkeypatch.setattr(mtp, "_mtp_sparse_indices", lambda: None)
 
 
 class _DraftRunner:
     """A DraftRunner whose launch records the steps it took."""
 
     L_ext, max_reqs = q38.TOKENS, q38.MAX_R
+    block_fp8 = False
 
     def __init__(self):
         self.launched = []
+        self.mtp_state = None
 
-    def launch(self, fb, hidden_states):
+    def launch(self, fb, hidden_states, mtp_state):
         self.launched.append((fb.forward_mode.name, int(fb.batch_size)))
+        self.mtp_state = mtp_state
         return "x", "hc"
 
 
@@ -308,7 +316,7 @@ class _QsaBackend:
 def test_a_draft_step_on_shared_sparse_indices_is_refused(monkeypatch, hybrid):
     from sglang.srt.model_executor import forward_context
 
-    monkeypatch.setattr(mtp, "_shares_mtp_sparse_indices", SHARES_MTP_SPARSE_INDICES)
+    monkeypatch.setattr(mtp, "_mtp_sparse_indices", MTP_SPARSE_INDICES)
     backend = _QsaBackend(shared=None)
     step_backend = SimpleNamespace(full_attn_backend=backend) if hybrid else backend
     monkeypatch.setattr(forward_context, "get_attn_backend", lambda: step_backend)
@@ -323,6 +331,27 @@ def test_a_draft_step_on_shared_sparse_indices_is_refused(monkeypatch, hybrid):
     with pytest.raises(ValueError, match="shares one sparse selection"):
         lm.forward(fb.input_ids, "p", fb)
     assert runner.launched == [("DECODE", 2)]
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_fp8_draft_routes_and_passes_shared_buffers(monkeypatch, shared):
+    lm, runner = _wrapped()
+    runner.block_fp8 = True
+    runner.max_reqs = q38._serving_max_reqs(_replace(VL, quantization_config=FP8_QUANT))
+    R = 2
+    state = SimpleNamespace(indices=object(), captured_len=object())
+    buffers = (state.indices, state.captured_len) if shared else None
+    get_state = mock.Mock(return_value=state if shared else None)
+    monkeypatch.setattr(mtp, "_mtp_sparse_indices", get_state)
+    for mode, tokens in (("DRAFT_EXTEND_V2", q38.TOKENS), ("DECODE", 1)):
+        fb = _step(mode, R, R * tokens)
+        lm.forward(fb.input_ids, "p", fb)
+        assert runner.mtp_state == buffers
+        fb = _step(mode, R + 1, (R + 1) * tokens)
+        assert lm.forward(fb.input_ids, "p", fb) == "the model's forward"
+    assert runner.launched == [("DRAFT_EXTEND_V2", R), ("DECODE", R)]
+    assert lm.ran == ["DRAFT_EXTEND_V2", "DECODE"]
+    assert get_state.call_count == 2
 
 
 def test_the_draft_writes_the_buffer_its_input_does_not_overlap():
@@ -345,7 +374,10 @@ def test_the_draft_reads_new_hidden_states_from_a_fixed_address(monkeypatch):
     r.x_buf = torch.zeros(S, 8, dtype=torch.bfloat16)
     r.scratch = r.epoch = torch.zeros(4, dtype=torch.int32)
     read = []
-    r.prepare_step = lambda fb, hs: (read.append(hs.data_ptr()), (r.scratch, None))[1]
+    r.prepare_step = lambda fb, hs, state: (
+        read.append(hs.data_ptr()),
+        (r.scratch, None),
+    )[1]
     r.kernel = lambda build: lambda *a, **kw: None
     monkeypatch.setattr(torch.cuda, "current_stream", lambda: None)
     fb = SimpleNamespace(input_ids=torch.arange(2))
@@ -359,7 +391,8 @@ def test_the_draft_reads_new_hidden_states_from_a_fixed_address(monkeypatch):
     assert read[-1] == hc.data_ptr() and hc2.data_ptr() == r.hc_bufs[1].data_ptr()
 
 
-def test_build_installs_the_wrapper(monkeypatch, caplog):
+@pytest.mark.parametrize("block_fp8", [False, True], ids=["mxfp4", "fp8"])
+def test_build_installs_the_wrapper(monkeypatch, caplog, block_fp8):
     from sgl_amd_mono.qwen38_flash_next.gfx950 import runner as R
 
     class _Runner(_DraftRunner):
@@ -367,12 +400,14 @@ def test_build_installs_the_wrapper(monkeypatch, caplog):
             super().__init__()
             # fault injection arms the target's launches only
             assert kw["fault"] is None
+            assert kw["block_fp8"] is block_fp8
+            self.block_fp8 = block_fp8
 
         def set_deadline(self, s):
             pass
 
     monkeypatch.setattr(weights, "param_ptrs", lambda model: {})
-    monkeypatch.setattr(weights, "mtp_views", lambda model, copies, params: {})
+    monkeypatch.setattr(weights, "mtp_views", lambda model, copies, params, **kw: {})
     monkeypatch.setattr(R, "DraftRunner", _Runner)
     layer = SimpleNamespace(rotary_emb=None, attn=SimpleNamespace(layer_id=48))
     lm = _MtpLm()
@@ -381,6 +416,8 @@ def test_build_installs_the_wrapper(monkeypatch, caplog):
     )
     # the checkpoint's config turns SGLang's QSA MTP index sharing on
     hf_config = _replace(VL, text_config=_replace(TEXT))
+    if block_fp8:
+        hf_config.quantization_config = FP8_QUANT
     hf_config.text_config.index_share_for_mtp_iteration = True
     with caplog.at_level("INFO"):
         draft = mtp._build(lm, hf_config, SimpleNamespace(copies={}, deadline_s=1.0))
@@ -389,12 +426,15 @@ def test_build_installs_the_wrapper(monkeypatch, caplog):
     fb = _step("DECODE", 1, 1)
     lm.forward(fb.input_ids, "p", fb)
     assert draft.runner.launched == [("DECODE", 1)] and lm.ran == []
-    # the draft worker reads the flag after the build: sharing off, on both levels
-    assert hf_config.text_config.index_share_for_mtp_iteration is False
-    assert hf_config.index_share_for_mtp_iteration is False
-    assert "QSA MTP index sharing off (index_share_for_mtp_iteration True" in (
-        caplog.text
-    )
+    # SGLang reads the flag after the build. FP8 can publish its selection;
+    # MXFP4 keeps sharing disabled on both config levels.
+    assert hf_config.text_config.index_share_for_mtp_iteration is block_fp8
+    if not block_fp8:
+        assert hf_config.index_share_for_mtp_iteration is False
+        assert (
+            "QSA MTP index sharing off (index_share_for_mtp_iteration True"
+            in caplog.text
+        )
 
 
 def test_the_draft_worker_reads_index_sharing_off_after_the_build():
@@ -410,6 +450,19 @@ def test_the_draft_worker_reads_index_sharing_off_after_the_build():
 def test_the_recipe_is_accepted():
     assert _config_reasons() == []
     assert _config_reasons(cfg=_replace(CFG, context_length=131072)) == []
+
+
+def test_native_block_fp8_config_is_accepted():
+    fp8 = _replace(VL, quantization_config=FP8_QUANT)
+    assert _config_reasons(hf_config=fp8) == []
+    assert q38._block_fp8(fp8) is True
+    for override in (
+        {"activation_scheme": "static"},
+        {"weight_block_size": [128, 64]},
+        {"quant_method": "mxfp8"},
+    ):
+        cfg = _replace(VL, quantization_config=FP8_QUANT | override)
+        assert _config_reasons(hf_config=cfg) == [q38._QUANTIZATION_REASON]
 
 
 @pytest.mark.parametrize(
@@ -467,6 +520,26 @@ def test_the_recipe_routes_verify_batches_of_one_to_eight():
     assert covered_capture_sizes(
         widths=q38.SPEC.widths("gfx950"), tokens_per_request=4, sizes=[1, 2, 4, 16]
     ) == [*range(1, 9), 16]
+
+
+@pytest.mark.parametrize("resolving", [True, False], ids=["resolve", "build"])
+def test_fp8_routes_narrow_verify_but_keeps_larger_stock_graphs(monkeypatch, resolving):
+    from sglang.srt import runtime_context
+
+    target = SimpleNamespace(hf_config=_replace(VL, quantization_config=FP8_QUANT))
+    cfg = SimpleNamespace(_model_config=target) if resolving else None
+    monkeypatch.setattr(sgl_amd_mono, "resolving_config", lambda: cfg)
+    monkeypatch.setattr(runtime_context, "process_model_config", lambda: target)
+
+    widths = q38.SPEC.widths("gfx950")
+    assert widths == tuple(range(4, 4 * q38.FP8_MAX_R + 1, 4))
+    # SGLang routes the family spec registered for the architecture
+    assert family.SPEC.widths("gfx950") == widths
+    assert covered_capture_sizes(
+        widths=widths, tokens_per_request=4, sizes=[1, 4, 8, 16]
+    ) == sorted({*range(1, q38.FP8_MAX_R + 1), 4, 8, 16})
+    target.hf_config = VL
+    assert q38.SPEC.widths("gfx950") == q38.WIDTHS
 
 
 def test_the_requirements_are_declared_sglang_reads():
@@ -528,7 +601,9 @@ def test_a_routed_verify_rotates_by_the_positions_sglang_applies(mrope):
     verify = VerifyRunner.__new__(VerifyRunner)
     verify.plans, verify.L = launch_plans(["gdn"] * 3 + ["qsa"]), 4
     verify.eos_token_id, verify.fault_site, verify.fault_after = 1, 0, 0
+    verify.block_fp8 = True
     assert all(k.seq_p0 for k in verify.keys(2, {}))
+    assert all(k.block_fp8 for k in verify.keys(2, {}))
 
 
 # ---------------------------------------------------------------- build keys
@@ -542,16 +617,25 @@ def test_a_build_key_reaches_the_jit_cache_key():
     assert {key: 1}[MonoBuild(plan="gdn,gdn,gdn,qsa", nreq=8, ntok=4, rtt_stride=262208)]  # fmt: skip
 
 
+def test_the_fp8_variant_has_a_separate_jit_key():
+    mxfp4 = MonoBuild(plan="qsa", nreq=1, ntok=1)
+    fp8 = MonoBuild(plan="qsa", nreq=1, ntok=1, block_fp8=True)
+    assert mxfp4 != fp8
+    assert dict(key_tuple(fp8, "digest"))["block_fp8"] is True
+    assert key_tuple(mxfp4, "digest") != key_tuple(fp8, "digest")
+
+
 @pytest.mark.parametrize(
     "kw",
     [
         dict(plan="gdn,mla", nreq=1, ntok=4),
         dict(plan="", nreq=1, ntok=4),
         dict(plan="qsa", nreq=9, ntok=1),
+        dict(plan="qsa", nreq=q38.FP8_MAX_R + 1, ntok=1, block_fp8=True),
         dict(plan="qsa", nreq=1, ntok=5),
         dict(plan="qsa", nreq=8, ntok=4, first_src="hidden"),
     ],
-    ids=["kind", "empty", "requests", "tokens", "first source"],
+    ids=["kind", "empty", "requests", "FP8 requests", "tokens", "first source"],
 )
 def test_a_build_key_out_of_the_kernels_range_is_refused(kw):
     with pytest.raises(ValueError):
@@ -683,6 +767,64 @@ def test_the_views_accept_the_layers():
     assert weights.layer_reasons(_layer("qsa"), 3, "qsa") == []
     assert weights.ngram_reasons(_layer("gdn", ple=True).ple) == []
     assert weights.mixer_reasons(_hc()) == []
+
+
+def _fp8_experts():
+    return SimpleNamespace(
+        num_fused_shared_experts=1,
+        moe_runner_config=SimpleNamespace(activation="silu"),
+        w13_weight=_meta(513, 1280, 2560, dtype=torch.float8_e4m3fn, is_shuffled=True),
+        w2_weight=_meta(513, 2560, 640, dtype=torch.float8_e4m3fn, is_shuffled=True),
+        w13_weight_scale_inv=_meta(513, 10, 20, dtype=torch.float32),
+        w2_weight_scale_inv=_meta(513, 20, 5, dtype=torch.float32),
+    )
+
+
+@pytest.mark.parametrize("kind", ["gdn", "qsa"])
+def test_native_fp8_reads_block_scales_and_bf16_projections_in_place(kind):
+    table = weights.GDN_PROJ if kind == "gdn" else weights.QSA_PROJ
+    layer = _layer(
+        kind,
+        **{
+            name: _w(96 if key == "ba" else n, k) for key, (name, n, k) in table.items()
+        },
+    )
+    experts = layer.mlp.experts = _fp8_experts()
+    assert weights.layer_reasons(layer, 0, kind, block_fp8=True) == []
+    for key, (w, scale) in weights.proj_params(layer, table, block_fp8=True).items():
+        assert w is weights._get(layer, table[key][0] + ".weight") and scale is None
+
+    # The scales are small enough to check actual storage aliasing on CPU.
+    experts.w13_weight_scale_inv = torch.empty(513, 10, 20, dtype=torch.float32)
+    experts.w2_weight_scale_inv = torch.empty(513, 20, 5, dtype=torch.float32)
+    views = weights.moe_params(experts, block_fp8=True)
+    assert views["gu"].shape == (513, 1280, 2560)
+    assert views["gu_s"].is_set_to(experts.w13_weight_scale_inv)
+    assert views["dn_s"].is_set_to(experts.w2_weight_scale_inv)
+
+
+@pytest.mark.parametrize(
+    "name, wrong",
+    [
+        ("w13_weight", _meta(513, 1280, 2560, dtype=torch.float8_e4m3fn)),
+        ("w2_weight_scale_inv", _meta(513, 5, 20, dtype=torch.float32).transpose(1, 2)),
+        ("w2_weight_scale_inv", _meta(513, 20, 5, dtype=torch.bfloat16)),
+        ("_aiter_gate_up_interleaved", True),
+    ],
+)
+def test_native_fp8_rejects_mismatched_expert_layout(name, wrong):
+    experts = _fp8_experts()
+    setattr(experts, name, wrong)
+    assert len(weights.moe_reasons(experts, block_fp8=True)) == 1
+
+
+def test_native_fp8_rejects_a_shuffled_bf16_projection():
+    w = torch.nn.Parameter(_meta(2560, 6144), requires_grad=False)
+    w.is_shuffled = True
+    layer = SimpleNamespace(o_proj=SimpleNamespace(weight=w))
+    assert weights.proj_reasons(
+        layer, {"out": weights.QSA_PROJ["out"]}, block_fp8=True
+    ) == ["o_proj.weight is shuffled; the kernel reads row-major BF16"]
 
 
 @pytest.mark.parametrize(

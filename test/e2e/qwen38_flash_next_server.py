@@ -1,14 +1,14 @@
-"""The Qwen3.8-Flash-Next server the serving tests launch: one MI355X, TP1, the
-MXFP4 / FP8-attention checkpoint, NEXTN with 3 draft steps (verify steps of 4 rows
-a request, 8 requests at the largest width: 32 rows).
+"""The Qwen3.8-Flash-Next server the serving tests launch: one MI355X, TP1,
+NEXTN with 3 draft steps (verify steps of 4 rows a request, 8 requests at the
+largest width: 32 rows).
 
-The cookbook's AMD recipe serves the BF16 / FP8 checkpoints at TP8; the launches
-run the whole model on one GPU, so these servers diverge from it in the TP size
-and the checkpoint (amd/Qwen3.8-Flash-Next-Quark-MXFP4-AttnFP8-PLEFP8)."""
+The default is the Quark MXFP4 checkpoint. Set QWEN38_FLASH_NEXT_FP8_MODEL_PATH
+to run the same tests against the native FP8 checkpoint."""
 
 import os
 
-MODEL = os.environ.get(
+FP8_MODEL = os.environ.get("QWEN38_FLASH_NEXT_FP8_MODEL_PATH")
+MODEL = FP8_MODEL or os.environ.get(
     "QWEN38_FLASH_NEXT_MODEL_PATH", "amd/Qwen3.8-Flash-Next-Quark-MXFP4-AttnFP8-PLEFP8"
 )
 ENV = {
@@ -37,3 +37,5 @@ ARGS = [
     "--max-running-requests",
     "16",
 ]
+if FP8_MODEL:
+    ARGS += ["--moe-runner-backend", "aiter", "--kv-cache-dtype", "bfloat16"]
