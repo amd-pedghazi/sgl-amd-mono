@@ -1,5 +1,5 @@
-"""Qwen3.8-Flash-Next with --enable-amd-monokernel on one MI355X: NEXTN verify
-steps of up to 8 requests x 4 tokens run the 13 launches. The startup line shows
+"""Qwen3.8-Flash-Next with --enable-amd-monokernel on one MI355X: the covered
+NEXTN verify steps (4 tokens per request) run the 13 launches. The startup line shows
 the tested batches run them; batches step past the largest width and back (GSM8K
 at 16 requests), the accept length holds, the tokens of covered steps are scored
 again by the normal prefill path (KL consistency), and a passkey deep in a 126k
@@ -19,7 +19,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import requests
-from qwen38_flash_next_server import ARGS, ENV, MODEL
+from qwen38_flash_next_server import ARGS, ENV, FP8_MODEL, MODEL
 from sglang.test.kl_test_utils import (
     test_input_output_logprobs_match_helper as assert_logprobs_match,
 )
@@ -30,6 +30,10 @@ from sglang.test.test_utils import (
     popen_launch_server,
     terminate_and_kill_process_tree,
 )
+
+from sgl_amd_mono.qwen38_flash_next.spec import FP8_MAX_R, MAX_R
+
+MONO_MAX_R = FP8_MAX_R if FP8_MODEL else MAX_R
 
 # a cold FlyDSL cache compiles each batch size's launches at its first forward
 LAUNCH_TIMEOUT = 3600
@@ -80,7 +84,7 @@ def _gsm8k(parallel: int, num_examples: int = 200):
 
 
 class TestMonokernelVerify(CustomTestCase):
-    """NEXTN verify steps: above 8 requests (32 rows) the normal path."""
+    """NEXTN verify steps: above the checkpoint's limit, the normal path."""
 
     @classmethod
     def setUpClass(cls):
@@ -100,11 +104,12 @@ class TestMonokernelVerify(CustomTestCase):
         # routing is fixed at startup; without this, the other tests could pass on
         # the normal path alone
         logs = _logs(self.logs)
+        req_counts = list(range(1, MONO_MAX_R + 1))
         # SGLang routes the architecture's family spec, which builds this
         # checkpoint's own
         self.assertIn(
             "monokernel qwen4_exp_family on gfx950 runs target_verify steps of "
-            f"batch size {list(range(1, 9))} x 4 tokens",
+            f"batch size {req_counts} x 4 tokens",
             logs,
         )
         self.assertIn(
@@ -114,14 +119,17 @@ class TestMonokernelVerify(CustomTestCase):
         # the MTP draft's own steps: SGLang's capture check never sees them, so the
         # spec logs each draft key at its first launch (graph warmup included)
         self.assertIn("monokernel qwen38_flash_next MTP draft: draft extend", logs)
-        for key in (("DRAFT_EXTEND_V2", 1, 4), ("DECODE", 1, 1)):
-            self.assertIn(f"monokernel qwen38_flash_next MTP draft runs {key}", logs)
+        for mode in ("DRAFT_EXTEND_V2", "DECODE"):
+            pattern = rf"monokernel qwen38_flash_next MTP draft runs \('{mode}', (\d+),"
+            self.assertEqual(
+                sorted({int(r) for r in re.findall(pattern, logs)}), req_counts
+            )
 
     # Runs last: after eager verify steps of more than 8 requests, SGLang's QSA prefill
     # (_compact_kv) faults on the next long multi-prompt prefill, with the monokernel
     # on or off, so the KL and passkey prefills run first.
     def test_e_gsm8k_and_accept_length(self):
-        for parallel in (1, 4, 16):  # 16: past the largest width and back
+        for parallel in sorted({1, min(4, MONO_MAX_R), 16}):
             with self.subTest(parallel=parallel):
                 metrics = _gsm8k(parallel)
                 print(f"{parallel=} {metrics=}")
@@ -138,7 +146,7 @@ class TestMonokernelVerify(CustomTestCase):
             DEFAULT_URL_FOR_TEST,
             {MODEL: {"kl_div": KL_BOUND}},
             MODEL,
-            max_samples=8,
+            max_samples=MONO_MAX_R,
             max_new_tokens=256,
         )
 
@@ -188,7 +196,7 @@ class TestMonokernelCheck(CustomTestCase):
                 log=(out, err),
             )
             try:
-                _gsm8k(parallel=4, num_examples=16)
+                _gsm8k(parallel=min(4, MONO_MAX_R), num_examples=16)
             finally:
                 terminate_and_kill_process_tree(process)
             log = _logs((out, err))

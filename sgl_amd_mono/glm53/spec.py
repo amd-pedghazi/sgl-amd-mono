@@ -67,11 +67,13 @@ logger = logging.getLogger(__name__)
 WIDTHS = (2, 4, 8, 12, 16)
 ROWS = tuple(range(1, max(WIDTHS) + 1))
 TP_SIZES = (2, 4, 8)
-# the launch widths at a TP size, if not WIDTHS: at TP2 (32 heads, 1024 expert rows a
-# rank) an 8-row MoE's mids and down products outgrow the LDS, and the indexer launch
-# below 4 rows faults, so its steps of 1 to 4 rows run at width 4; at TP4 (16 heads a
-# rank) a 16-row launch outgrows the LDS, so a step past 12 rows runs SGLang's path
+# At TP2 the indexer faults below width 4. Only the A4W4 target has wider launches
+# at TP2; the ordinary decode and NextN paths stay at width 4. At TP4 a 16-row
+# launch outgrows the LDS, so a step past 12 rows runs SGLang's path.
 TP_WIDTHS = {2: (4,), 4: (2, 4, 8, 12)}
+TP2_DEFAULT_DRAFT_TOKENS = 4
+TP2_WIDE_DRAFT_TOKENS = 6
+TP2_MXFP4_WIDTHS = (4, 8, 12)
 # the rows MXFP4 experts on MXFP8 rows (GLM-5.2, the FP4 MFMA) launch up to at a TP
 # size: past them the launches do not beat SGLang's path (100K keys, 4 rows a
 # request, ms a token: TP8 12 rows 3.17 against 3.97, 16 rows 4.11 against 4.13;
@@ -80,7 +82,20 @@ TP_WIDTHS = {2: (4,), 4: (2, 4, 8, 12)}
 NATIVE_FP4_ROWS = {4: 12, 8: 12}
 
 
-def tp_widths(tp: int, native_fp4: bool = False) -> tuple:
+def tp_widths(
+    tp: int, native_fp4: bool = False, *, a4w4: bool = False, draft_tokens: int = 0
+) -> tuple:
+    if (
+        tp == 2
+        and a4w4
+        and not native_fp4
+        and draft_tokens
+        in (
+            TP2_DEFAULT_DRAFT_TOKENS,
+            TP2_WIDE_DRAFT_TOKENS,
+        )
+    ):
+        return TP2_MXFP4_WIDTHS
     widths = TP_WIDTHS.get(tp, WIDTHS)
     if not native_fp4:
         return widths
@@ -111,6 +126,7 @@ SGLANG_READS = {
         "speculative_eagle_topk",
         "speculative_num_steps",
         "speculative_num_draft_tokens",
+        "tp_size",
         "watchdog_timeout",
     ),
     "srt/distributed/parallel_state.py": ("cpu_group",),
@@ -183,6 +199,7 @@ SGLANG_READS = {
         "get_device",
         "get_model",
         "get_parallel",
+        "get_spec",
         "process_model_config",
         '"tp_rank"',
         '"tp_size"',
@@ -324,6 +341,15 @@ def _config_disable_reasons(cfg, hf_config) -> list[str]:
         or cfg.speculative_num_draft_tokens != cfg.speculative_num_steps + 1
     ):
         reasons.append("MTP verifies one draft chain: topk 1, draft tokens = steps + 1")
+    if (
+        cfg.speculative_algorithm is not None
+        and cfg.tp_size == 2
+        and (cfg.speculative_num_draft_tokens or 0) > TP2_DEFAULT_DRAFT_TOKENS
+        and cfg.speculative_num_draft_tokens != TP2_WIDE_DRAFT_TOKENS
+    ):
+        reasons.append(
+            "TP2 MTP supports up to 4 draft tokens, or exactly 6 with A4W4 dense layers and experts"
+        )
     # HiCache keeps SGLang's device DSA pool and loads a layer before its getters
     # return; the other offloads are untested
     if cfg.enable_lmcache or cfg.enable_flexkv or cfg.disaggregation_decode_enable_offload_kvcache:  # fmt: skip
@@ -621,7 +647,12 @@ class _Built:
 
 
 def _build(model, hf_config, ctx) -> _Built:
-    from sglang.srt.runtime_context import get_model, get_parallel, process_model_config
+    from sglang.srt.runtime_context import (
+        get_model,
+        get_parallel,
+        get_spec,
+        process_model_config,
+    )
 
     from sgl_amd_mono.common import guard
     from sgl_amd_mono.glm53.gfx950.layout import INDEX_KEYS_PER_TASK
@@ -672,6 +703,16 @@ def _build(model, hf_config, ctx) -> _Built:
     native_fp4 = not dense_mxfp4 and any(
         L.w.mxfp4 for L in layers.values() if not L.w.dense
     )
+    a4w4, draft_tokens = False, 0
+    if tp == 2:
+        spec_args = get_spec()
+        if spec_args.speculative_algorithm == "EAGLE":
+            draft_tokens = spec_args.speculative_num_draft_tokens or 0
+        a4w4 = dense_mxfp4 and all(L.w.mxfp4 for L in layers.values())
+        if draft_tokens == TP2_WIDE_DRAFT_TOKENS and not a4w4:
+            raise ValueError(
+                "GLM-5.3 monokernel: TP2 MTP6 needs A4W4 dense layers and experts"
+            )
     dense = {L.w.dense for L in layers.values() if L.w.dense}
     if len(dense) > 1 or not layers[0].w.dense or layers[0].w.index is None:
         raise ValueError(
@@ -705,7 +746,7 @@ def _build(model, hf_config, ctx) -> _Built:
     # the keys an indexer row scores at most: the served context's, in whole tasks
     tasks = -(-context_len // INDEX_KEYS_PER_TASK)
     max_seq = tasks * INDEX_KEYS_PER_TASK
-    allowed = tp_widths(p.tp_size, native_fp4)
+    allowed = tp_widths(tp, native_fp4, a4w4=a4w4, draft_tokens=draft_tokens)
     cap = max(allowed)
     widths = sorted({_width(r, allowed) for r in ctx.widths if r <= cap})
     if not widths:

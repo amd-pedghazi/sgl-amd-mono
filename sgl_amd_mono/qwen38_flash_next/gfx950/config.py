@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Qwen3.8-Flash-Next monokernel geometry (``amd/Qwen3.8-Flash-Next-Quark-MXFP4-
-AttnFP8-PLEFP8``, SGLang's Qwen4-Exp) and the build key of one launch."""
+"""Qwen3.8-Flash-Next (SGLang's Qwen4-Exp) geometry and launch build key."""
 
 import msgspec
+
+from sgl_amd_mono.qwen38_flash_next import FP8_MAX_R
 
 # the text config's shapes, which the kernel builds in
 HIDDEN = 2560
@@ -19,10 +20,11 @@ GDN_KEY_DIM = GDN_HK * GDN_DK  # 2048
 GDN_VAL_DIM = GDN_HV * GDN_DV  # 6144
 GDN_CONV_DIM = 2 * GDN_KEY_DIM + GDN_VAL_DIM  # 10240
 GDN_QKVZ = 2 * GDN_KEY_DIM + 2 * GDN_VAL_DIM  # 16384
-# MoE: 512 routed MXFP4 experts, top-10, and the shared expert fused at index 512
+# MoE: 512 routed experts, top-10, and the shared expert fused at index 512
 N_EXPERTS = 512
 TOPK = 10
 MOE_INTER = 640
+FP8_BLOCK = 128
 
 # a launch's rows: R requests x L verify tokens (row t: request t // L, step t % L)
 MAX_R = 8
@@ -78,20 +80,29 @@ class MonoBuild(msgspec.Struct, frozen=True):
     # fault_after steps have run
     fault_site: int = 0
     fault_after: int = 0
+    # Native 128x128 block-FP8 experts and BF16 projections, instead of the
+    # Quark checkpoint's MXFP4 experts and per-channel FP8 projections.
+    block_fp8: bool = False
+    # SGLang's shared draft QSA row stride in int32 elements. Zero means that
+    # SGLang did not enable MTP index sharing for this step.
+    mtp_index_stride: int = 0
 
     def __post_init__(self) -> None:
         kinds = self.layers
         if not kinds or any(k not in ("gdn", "qsa") for k in kinds):
             raise ValueError(f"plan {self.plan!r}: layer kinds are gdn or qsa")
-        if not (1 <= self.nreq <= MAX_R and 1 <= self.ntok <= MAX_L):
+        max_reqs = FP8_MAX_R if self.block_fp8 else MAX_R
+        if not (1 <= self.nreq <= max_reqs and 1 <= self.ntok <= MAX_L):
             raise ValueError(
-                f"{self.nreq} requests x {self.ntok} tokens: the kernel takes 1..{MAX_R}"
+                f"{self.nreq} requests x {self.ntok} tokens: the kernel takes 1..{max_reqs}"
                 f" requests of 1..{MAX_L} tokens"
             )
         if self.nreq * self.ntok > MAX_T:
             raise ValueError(f"{self.nreq * self.ntok} rows, past {MAX_T}")
         if self.first_src not in ("global", "embed", "mtp"):
             raise ValueError(f"first_src {self.first_src!r}")
+        if self.mtp_index_stride and (self.first_src != "mtp" or self.plan != "qsa"):
+            raise ValueError("MTP index sharing requires a QSA draft launch")
 
     @property
     def layers(self) -> tuple:

@@ -47,3 +47,5 @@ LAYER_PATTERN = ("linear_attention",) * 3 + ("full_attention",)
 # the tokens a request's context holds at most, verify tokens included: 9 index
 # segments of 8192 compressed blocks of 4 (``gfx950/layout.MAX_CTX``)
 MAX_CTX = 294912
+# Larger block-FP8 batches run stock SGLang.
+FP8_MAX_R = 2

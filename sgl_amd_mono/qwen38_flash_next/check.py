@@ -184,7 +184,7 @@ def _load(path: str, names: list[str], device) -> dict:
     return out
 
 
-def weights(model, kinds: list[str]) -> None:
+def weights(model, kinds: list[str], *, block_fp8: bool = False) -> None:
     """Check mode, at build: the tensors the launches read of layers 0, 1 and 3
     (SGLang's params, its AITER-shuffled experts and FP8 projections un-shuffled)
     against the checkpoint's bytes. A layout SGLang changed would not fault, it
@@ -193,17 +193,22 @@ def weights(model, kinds: list[str]) -> None:
     from sgl_amd_mono.qwen38_flash_next.gfx950 import weights as views
 
     path, layers = _checkpoint_dir(), model.model.layers
+    # Native FP8's shared expert is BF16 in the checkpoint, but the fused
+    # slot is loaded by SGLang into FP8 storage. Check the routed blocks here.
+    experts = CHECKED_EXPERTS[:-1] if block_fp8 else CHECKED_EXPERTS
+    expert_scale = "weight_scale_inv" if block_fp8 else "weight_scale"
+    proj_fields = ("weight",) if block_fp8 else ("weight", "weight_scale")
     for i, kind in CHECKED_LAYERS.items():
         assert kinds[i] == kind, (i, kinds[i])
         layer, p = layers[i], f"{PREFIX}layers.{i}."
         small = views.checkpoint_dict(layer, kind, layer.ple is not None)
         table = views.GDN_PROJ if kind == "gdn" else views.QSA_PROJ
-        proj = views.proj_params(layer, table)
+        proj = views.proj_params(layer, table, block_fp8=block_fp8)
         names = [p + k for k in small]
-        names += [f"{p}{x}.{y}" for k in proj for x in PROJ_SOURCES[kind][k] for y in ("weight", "weight_scale")]  # fmt: skip
-        for e in CHECKED_EXPERTS:
+        names += [f"{p}{x}.{y}" for k in proj for x in PROJ_SOURCES[kind][k] for y in proj_fields]  # fmt: skip
+        for e in experts:
             src = _expert_name(e)
-            names += [f"{p}{src}.{w}_proj.{y}" for w in ("gate", "up", "down") for y in ("weight", "weight_scale")]  # fmt: skip
+            names += [f"{p}{src}.{w}_proj.{y}" for w in ("gate", "up", "down") for y in ("weight", expert_scale)]  # fmt: skip
         ref = _load(path, names, layer.mlp.experts.w13_weight.device)
         bad = [
             k
@@ -212,7 +217,12 @@ def weights(model, kinds: list[str]) -> None:
         ]
         for k, (w, sc) in proj.items():
             srcs = PROJ_SOURCES[kind][k]
-            ref_w = torch.cat([ref[f"{p}{x}.weight"] for x in srcs]).view(torch.uint8)
+            ref_w = torch.cat([ref[f"{p}{x}.weight"] for x in srcs])
+            if block_fp8:
+                if not torch.equal(w, ref_w):
+                    bad.append(k)
+                continue
+            ref_w = ref_w.view(torch.uint8)
             ref_s = torch.cat([ref[f"{p}{x}.weight_scale"].float().reshape(-1) for x in srcs])  # fmt: skip
             n = ref_w.shape[0]
             got = packing.unshuffle16(w)
@@ -222,13 +232,15 @@ def weights(model, kinds: list[str]) -> None:
                 and not got[n:].any()
             ):
                 bad.append(k)
-        moe = views.moe_params(layer.mlp.experts)
-        for e in CHECKED_EXPERTS:
+        moe = views.moe_params(layer.mlp.experts, block_fp8=block_fp8)
+        for e in experts:
             src = _expert_name(e)
-            got = packing.unshuffle_moe_expert(moe, e)
+            got = packing.unshuffle_moe_expert(moe, e, block_fp8=block_fp8)
             want = [
-                ref[f"{p}{src}.{w}_proj.{y}"].view(torch.uint8)
-                for y in ("weight", "weight_scale")
+                ref[f"{p}{src}.{w}_proj.{y}"].float()
+                if block_fp8 and y == expert_scale
+                else ref[f"{p}{src}.{w}_proj.{y}"].view(torch.uint8)
+                for y in ("weight", expert_scale)
                 for w in ("gate", "up", "down")
             ]
             bad += [f"expert {e} {n}" for n, g, r in zip(("gate", "up", "down", "gate_s", "up_s", "down_s"), got, want) if not torch.equal(g, r)]  # fmt: skip
@@ -247,5 +259,5 @@ def weights(model, kinds: list[str]) -> None:
                 i,
                 len(small),
                 len(table),
-                len(CHECKED_EXPERTS),
+                len(experts),
             )
