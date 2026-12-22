@@ -116,8 +116,8 @@ def parse_wire_rule(w: str) -> tuple[str, int, str]:
     return w, 0, w
 
 
-def wire_for(rule: str, m: int) -> str:
-    lo, n, hi = parse_wire_rule(rule)
+def wire_for(rule: tuple[str, int, str], m: int) -> str:
+    lo, n, hi = rule
     return hi if m >= n else lo
 
 
@@ -227,6 +227,7 @@ class AsmLayers:
         if tp != 4:
             raise ValueError(f"the asm decode layers are written for TP4, not TP{tp}")
         self.rank, self.wire = rank, wire()
+        self._wire_rule = parse_wire_rule(self.wire)
         if rank == 0:
             logger.info("asm wide path: all-reduce wire %s", self.wire)
         self.guard = AsmGuard(rank, cpu_group, 4, deadline_s=deadline_s)
@@ -270,7 +271,7 @@ class AsmLayers:
         """K1 then K2 of layer ``L``: what ``spec._launch`` returns."""
         m = pending_post[1].shape[0]
         assert m <= MAX_M, m
-        wire_m = wire_for(self.wire, m)
+        wire_m = wire_for(self._wire_rule, m)
         if self.k1 is None:
             k1 = attention_half(
                 L=L, positions=positions, forward_batch=forward_batch,
@@ -280,6 +281,7 @@ class AsmLayers:
             k1 = self._asm_k1(
                 L=L, plan=plan, positions=positions, forward_batch=forward_batch,
                 pending_post=pending_post, prev_pre=prev_pre, capture=capture,
+                wire=wire_m,
             )  # fmt: skip
         x_attn, residual, post_a, comb_a, pre_a = (t.contiguous() for t in k1)
         out = self.k2(
@@ -291,7 +293,7 @@ class AsmLayers:
         return out
 
     def _asm_k1(
-        self, L, plan, positions, forward_batch, pending_post, prev_pre, capture
+        self, L, plan, positions, forward_batch, pending_post, prev_pre, capture, wire
     ):
         """The asm K1 of layer ``L`` on SGLang's caches and key lists, as
         ``spec._launch`` hands them to the monokernel's K1 (the caches set there at the
@@ -324,7 +326,7 @@ class AsmLayers:
             w=self._w1[L.i], L=L, x=x, residual=residual, post=post, comb=comb,
             prev_pre=prev_pre, pos=pos, slot=slot,
             caches=(L.swa, L.swa_block, L.comp, L.comp_block), keys=keys, index=index,
-            wire=wire_for(self.wire, m),
+            wire=wire,
         )  # fmt: skip
         aux = None if capture is None else capture(L, m)
         if aux is not None:

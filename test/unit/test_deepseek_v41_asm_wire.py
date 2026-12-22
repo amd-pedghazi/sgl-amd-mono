@@ -6,8 +6,8 @@ from sgl_amd_mono.deepseek_v41.asm import layer
 
 
 def test_a_rows_rule_switches_the_wire_at_its_row_count():
-    rule = "bf16<128:i4f8"
-    assert layer.parse_wire_rule(rule) == ("bf16", 128, "i4f8")
+    rule = layer.parse_wire_rule("bf16<128:i4f8")
+    assert rule == ("bf16", 128, "i4f8")
     assert [layer.wire_for(rule, m) for m in (49, 127, 128, 256)] == [
         "bf16",
         "bf16",
@@ -15,7 +15,8 @@ def test_a_rows_rule_switches_the_wire_at_its_row_count():
         "i4f8",
     ]
     for plain in layer.WIRE_NAMES:
-        assert [layer.wire_for(plain, m) for m in (49, 256)] == [plain, plain]
+        plain_rule = layer.parse_wire_rule(plain)
+        assert [layer.wire_for(plain_rule, m) for m in (49, 256)] == [plain, plain]
 
 
 @pytest.mark.parametrize(
