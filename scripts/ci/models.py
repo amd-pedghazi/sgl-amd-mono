@@ -1,17 +1,26 @@
-"""The models the AMD PR test and nightly run, one entry a served model.
+"""The checks of the AMD CI and the models it runs, one entry a served model.
 
-A PR runs the entries whose ``packages`` it touches; a change to ``common/``,
-``sgl_amd_mono/__init__.py`` or ``pyproject.toml`` runs all of them. The nightly
-runs the entries marked ``nightly`` on main (those the PR test runs at the tests
-tier, see ``nightly_tier``), and the weekly run (Saturdays) those and the ones
-marked ``weekly``, all in full. Each entry
-names the server its accuracy and speed tests launch (a recipe module under
-``test/e2e`` and its argument list, or ``env`` / ``args`` given here), the
-checkpoints on the CI nodes, its kernel and serving tests, its kernel-only
-timing scripts and the client concurrencies of the speed test.
+A job is one model and runs a list of checks (``CHECKS``; ``checks_for`` gives
+the list, scripts/ci/README.md the table). A PR runs the entries whose
+``packages`` it touches; a change to ``common/``, ``sgl_amd_mono/__init__.py`` or
+``pyproject.toml`` runs all of them. The nightly runs the entries marked
+``nightly`` on main, and the weekly run (Saturdays) those and the ones marked
+``weekly``.
+
+An entry's fields, and the check each feeds:
+
+* ``kernel_tests``: kernel-tests;
+* ``microbench`` (kernel timing scripts): kernel-speed;
+* ``recipe`` (a module under ``test/e2e`` and its argument list; or ``env`` /
+  ``args`` given here) and ``paths`` (the checkpoints on the CI nodes): the server
+  of server-startup, server-speed and server-accuracy;
+* ``e2e_tests`` and ``server_tests_timeout`` (seconds, 6 h if unset): server-tests;
+* ``concurrency`` and ``gate_concurrency``: server-speed;
+* ``evals`` and ``eval_args`` ({benchmark: extra sgl-eval arguments}):
+  server-accuracy.
 
 An entry without a checkpoint on the CI nodes, or on a GPU the nodes do not
-have, still runs its unit and kernel tests; the report names what it skipped.
+have, still runs its kernel tests; the report names what it could not run.
 """
 
 import os
@@ -43,6 +52,7 @@ CHECKPOINTS = [
         "amd/MiniMax-M3.1-Flash-Quark-MXFP4",
         "Qwen/Qwen3.5-397B-A17B-FP8",
         "amd/Qwen3.8-Flash-Next-Quark-MXFP4-AttnFP8-PLEFP8",
+        "Qwen/Qwen4-35B-A3B-1118",
         "amd/Qwen3.8-2.4T-A95B-Quark-MXFP4",
         "amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4",
         "RadixArk/Muse-Spark-Open-DFlash2",
@@ -58,48 +68,58 @@ COMMON_KERNEL_TESTS = [
     "test/kernels/test_guard_multi_rank.py",
     "test/kernels/test_compiled_dispatch.py",
 ]
-# What a PR's common job leaves to the nightly (pytest -k): the TP4 fault sweep
-# (8 fault runs, 9 of `common`'s ~14 minutes). A PR still runs the TP2 fault test
-# and the clean run, so the guard's stop on a fault is checked on every PR.
-PR_COMMON_KERNEL_DESELECT = "not test_fault_stops_every_rank_tp4"
 
-# The PR test's stages, in order: a stage that fails stops the ones after it. The
-# first two are jobs of their own (cpu-tests.yml, then `common`); the rest run in each
-# model's job (run_model.py). (name, what it runs), as the report shows them.
-PR_STAGES = [
-    ("static-checks", "CPU: every test under test/unit, the SGLang contract included"),
-    (
-        "common-runtime",
-        "`common`: the unit tests on a GPU node and the common kernel tests (guard, sync, compiled dispatch)",
-    ),
-    (
-        "server-check",
-        "the PR's server with the monokernels on: startup, routing lines, 8 requests; the serving tests that check routing and KL against prefill",
-    ),
-    (
-        "serving-tests",
-        "the model's other serving tests (MTP verify, per-layer numerics, passkey, GSM8K 200, the fault stop last)",
-    ),
-    (
+# The checks, in the order a job runs them: {name: what it runs}. The one place
+# that names them: run_model.py runs the method of the same name (- as _), and the
+# report's rows, ``result.json["checks"]`` and the log files carry these names.
+CHECKS = {
+    "image-baked-mono-unit-tests": "pytest test/unit of the sgl-amd-mono baked into the SGLang image",
+    "image-baked-mono-server-startup": "the model's server on the sgl-amd-mono baked into the SGLang image",
+    "unit-tests": "pytest test/unit in the SGLang image: the Python logic (contract, specs, forward drift, digests); a PR fails on the failures it adds to its base branch's",
+    "server-startup": "the server with the monokernels on: it starts, logs its routing lines, answers 8 requests",
+    "server-tests": "the model's test/e2e/test_*_server.py",
+    "kernel-tests": "the job's kernel test files (`kernel_tests`; `COMMON_KERNEL_TESTS` in `common`)",
+    "kernel-speed": "the kernel timing scripts (`microbench`); the timings are shown, not judged",
+    "server-accuracy": "sgl-eval benchmarks, monokernels on against off",
+    "server-speed": "median TPOT of the fixed-length load (InferenceX 8k/1k) at every `concurrency` of the model; a loss gates at its `gate_concurrency`: the PR against its base, main against the monokernel-off reference",
+}
+
+
+def checks_for(
+    model: str, run: str = "pr", speed: bool = False, accuracy: bool = False
+):
+    """The checks a job runs, in order. ``run``: pr, nightly or weekly. ``speed``
+    and ``accuracy`` add server-speed and server-accuracy in a PR; the nightly has
+    server-accuracy (GSM8K), the weekly run both.
+    The nightly and weekly start with the sgl-amd-mono baked into the SGLang image."""
+    main = run != "pr"
+    if model == "common":
+        # the same in every run; the CPU job (cpu-tests.yml) is a PR's first look
+        baked = ["image-baked-mono-unit-tests"] if main else []
+        return [*baked, "unit-tests", "kernel-tests"]
+    checks = [
+        *(["image-baked-mono-server-startup"] if main else []),
+        "server-startup",
+        "server-tests",
         "kernel-tests",
-        "the model's kernel tests at the PR's widths, TP2/TP4, and its kernel timing scripts",
-    ),
-    (
-        "accuracy-and-perf",
-        "the base branch's speed test and timing scripts, then GSM8K with the monokernels on vs off and the PR's speed test (each after an untimed warm-up pass and a cache flush)",
-    ),
-]
-# The tests in a model's serving test file that the server-check stage runs.
-SERVER_CHECK_SELECT = "match_prefill or run_the_monokernels"
+        "kernel-speed",
+    ]
+    if accuracy or main:
+        checks.append("server-accuracy")
+    if speed or run == "weekly":
+        checks.append("server-speed")
+    return checks
+
 
 # Paths whose change runs every model.
 SHARED_PATHS = ("sgl_amd_mono/common/", "sgl_amd_mono/__init__.py", "pyproject.toml")
 
-# A PR whose own package code changes in more models than this (a refactor or an
-# API move across packages) runs each of them at the smoke tier, not the full one:
-# 14 full-tier jobs hold both GPU runners for most of a day. The weekly run runs them
-# all in full; a maintainer can dispatch the PR test with `models` for a full run.
-FULL_TIER_MAX_MODELS = 3
+# A PR whose code changes in more model packages (sgl_amd_mono/<pkg>/) than this (a refactor or an
+# API move across packages) runs them as a shared-code change does: server-speed,
+# no server-accuracy, whose benchmarks on every model would hold the two GPU
+# runners for most of a day. A maintainer can dispatch the PR test with `models`
+# to run server-accuracy on a PR.
+MAX_PACKAGES_MEASURED = 3
 
 # The fixed-length speed test (InferenceX's): random prompts of 8k +/- 20% tokens
 # in, 1k +/- 20% out, 10 prompts a concurrency slot.
@@ -109,11 +129,9 @@ ISL, OSL, RANGE_RATIO, PROMPTS_PER_SLOT = 8192, 1024, 0.8, 10
 # the same build and server recipe. GSM8K (all 1319 questions) gates: the two runs
 # are compared question by question (exact McNemar test), and a significant loss
 # with the monokernels on fails. The others have too few questions to gate on;
-# a score more than ``warn`` below the off run's is a warning. A PR runs GSM8K
-# (and GPQA with the `run-ci-extra` label); a model the nightly runs in full (none
-# today: ``nightly_tier``) gets its benchmarks but the ``weekly`` ones, and the
-# weekly run (Saturdays) runs all of them. AIME26 x4 is the costliest (~23K tokens
-# an answer).
+# a score more than ``warn`` below the off run's is a warning. A PR and the nightly
+# run GSM8K (a PR GPQA too with the `run-ci-extra` label), and the weekly run
+# (Saturdays) runs all of them. AIME26 x4 is the costliest (~23K tokens an answer).
 EVALS = {
     # max tokens: room for a thinking model's whole answer. Repeats are explicit:
     # sgl-eval's own defaults are 8 for GPQA and 16 for AIME.
@@ -122,7 +140,6 @@ EVALS = {
     "aime26": {
         "args": ["--max-tokens", "65536", "--n-repeats", "4"],
         "warn": 0.03,
-        "weekly": True,
     },
     # vision models only
     "mmmu_pro": {"args": ["--max-tokens", "8192", "--n-repeats", "1"], "warn": 0.03},
@@ -130,37 +147,34 @@ EVALS = {
 PR_EVALS = ["gsm8k"]
 # Added to a PR run by the `run-ci-extra` label: GSM8K's short answers cannot show
 # a loss at long context, GPQA's long ones can. It gates like GSM8K (paired against
-# the monokernel-off reference) in a PR run, and only warns in the nightly.
+# the monokernel-off reference) in a PR run; the nightly does not run it.
 EXTRA_EVALS = ["gpqa"]
-# The nightly runs no off side. It holds each on score to the model's fixed
-# ``baseline`` ({benchmark: minimum score}): below it fails for GSM8K and warns
-# for the rest. A benchmark without one is compared with the monokernel-off
-# reference (the latest weekly run's off result) instead. Each weekly report
+# The nightly holds each on score to the model's fixed ``baseline`` ({benchmark:
+# minimum score}): below it fails for GSM8K and warns for the rest. A benchmark
+# without one is compared with the monokernel-off reference (the latest weekly
+# run's off result), or, when the reference lacks it, with an off side the
+# nightly runs itself. Each weekly report
 # suggests baselines (the off score less the benchmark's margin,
 # ``BASELINE_MARGIN``) to copy into the model's entry.
 BASELINE_MARGIN = {"gsm8k": 0.015, "gpqa": 0.05, "aime26": 0.03, "mmmu_pro": 0.03}
 TEXT_EVALS = ["gsm8k", "gpqa", "aime26"]
 
 
-def weekly_eval(model: dict, name: str) -> bool:
-    """Whether benchmark ``name`` of ``model`` runs only in the weekly run: a
-    ``weekly`` benchmark, or one the model's ``weekly_evals`` lists (a benchmark
-    too slow for the nightly at the model's concurrency)."""
-    return bool(EVALS[name].get("weekly")) or name in model.get("weekly_evals", ())
+def evals_for(model: dict, run: str, extra: bool = False):
+    """The benchmarks server-accuracy runs for ``model``: GSM8K in a PR (GPQA too
+    with ``extra``, the run-ci-extra label) and in the nightly, all of them in the
+    weekly run."""
+    names = model.get("evals", [])
+    if run == "weekly":
+        return names
+    extra = extra and run == "pr"
+    return [e for e in PR_EVALS + (EXTRA_EVALS if extra else []) if e in names]
 
 
-def nightly_tier(model: dict) -> str:
-    """The tier a ``nightly`` model runs at in the nightly. The PR test runs a model's
-    accuracy benchmark and speed test on every change to its package (a model
-    without ``"pr": False``), so its numbers on main change only through a tested
-    PR; between PRs only the SGLang image changes, and the model's tests, serving
-    tests and the pinned sgl-amd-mono check catch that the day it does. Such a
-    model runs the nightly at the tests tier (quick kernel widths, no benchmark or
-    speed test) and its benchmarks, speed test and full kernel widths in the weekly
-    run. A model the PR test does not run would run the nightly in full. A model
-    the PR test runs that is not marked ``nightly`` (GLM-5.3-Flash, Qwen3.5) gets
-    the image check only in the weekly run."""
-    return "tests" if model.get("pr", True) else "full"
+def eval_args(model: dict, name: str):
+    """The sgl-eval arguments of benchmark ``name`` for ``model``: the
+    benchmark's own, then the model's ``eval_args`` for it."""
+    return EVALS[name]["args"] + model.get("eval_args", {}).get(name, [])
 
 
 # One-sided significance level of the GSM8K test.
@@ -178,6 +192,28 @@ PERF_LOSS = 0.05
 GAIN_TYPES = ("Perf", "Feat")
 
 MODELS = {
+    "ergo": {
+        "name": "Amazon Ergo",
+        "packages": ["ergo"],
+        "tp": 8,
+        "paths": {
+            "ERGO_MODEL_PATH": f"{HF}/Amazon-FMR/Ergo",
+            "ERGO_DRAFT_MODEL_PATH": f"{HF}/Amazon-FMR/Ergo-dspark",
+        },
+        "recipe": ("ergo_server", "ARGS"),
+        "kernel_tests": [
+            "test/kernels/test_ergo_kernels.py",
+            "test/kernels/test_ergo_swa_draft_kernels.py",
+            "test/kernels/test_ergo_global_attn_kernels.py",
+        ],
+        "e2e_tests": ["test/e2e/test_ergo_server.py"],
+        "microbench": [
+            "torchrun --nproc-per-node 8 test/kernels/ergo/check_layer.py --widths 7 14 --bench 32 --front --rope --kv 1"
+        ],
+        "evals": TEXT_EVALS,
+        "concurrency": [1, 2, 3],
+        "gate_concurrency": [1, 2],
+    },
     "deepseek_v41": {
         "name": "DeepSeek-V4.1-Flash",
         # Phase 1 of the nightly
@@ -308,10 +344,11 @@ MODELS = {
         "tp": 2,
         "paths": {"GLM_53_MODEL_PATH": f"{HF}/amd/GLM-5.3-Quark-MXFP4-AttnFP8"},
         "recipe": ("glm53_server", "TP2_ARGS"),
-        # test_glm53_kernels.py, its TP2 cases included, runs under glm53; the
-        # serving test's recipe is TP8
+        # test_glm53_kernels.py, its TP2 cases included, runs under glm53.
         "kernel_tests": [],
-        "e2e_tests": [],
+        # The recipe serves without MTP; the serving test launches its own MTP4 and
+        # MTP6 servers (glm53_tp2_mtp_server.py) for the verify steps of up to 12 rows
+        "e2e_tests": ["test/e2e/test_glm53_tp2_mtp_server.py"],
         "microbench": [
             "torchrun --nproc-per-node 2 test/kernels/glm53/time_layers.py --kind model --rows 4 --mxfp4"
         ],
@@ -330,7 +367,10 @@ MODELS = {
         "tp": 4,
         "paths": {"GLM_53_FLASH_MODEL_PATH": f"{HF}/amd/GLM-5.3-Flash-Quark-MXFP4"},
         "recipe": ("glm53_flash_server", "ARGS"),
-        "kernel_tests": ["test/kernels/test_glm53_flash_kernels.py"],
+        "kernel_tests": [
+            "test/kernels/test_glm53_flash_kernels.py",
+            "test/kernels/test_glm53_flash_wide_kernels.py",
+        ],
         "e2e_tests": ["test/e2e/test_glm53_flash_server.py"],
         "microbench": [
             "torchrun --nproc-per-node 4 test/kernels/glm53_flash/time_layers.py --kind model --rows 2,4,8"
@@ -364,9 +404,6 @@ MODELS = {
             "torchrun --nproc-per-node 8 test/kernels/kimi_k3/time_k2.py --rows 8 --flush 1024"
         ],
         "evals": TEXT_EVALS + ["mmmu_pro"],
-        # one request at a time, MMMU-Pro takes ~8 h and held a CI node for most of
-        # the nightly; it runs in the weekly run only
-        "weekly_evals": ["mmmu_pro"],
         # the recipe runs one request a step (DSpark verify steps of 8 rows)
         "concurrency": [1],
         "gate_concurrency": [1],
@@ -411,6 +448,7 @@ MODELS = {
             "test/kernels/test_kimi_k31_k1_ring.py",
             "test/kernels/test_kimi_k3_k1.py",
             "test/kernels/test_kimi_k3_kernels.py",
+            "test/kernels/test_kimi_k3_mla_pre.py",
             "test/kernels/test_kimi_k3_wide_fp8.py",
         ],
         "e2e_tests": ["test/e2e/test_kimi_k31_server.py"],
@@ -469,6 +507,9 @@ MODELS = {
         ],
         "microbench": [],
         "evals": TEXT_EVALS,
+        # GSM8K with thinking off: with it on and greedy decoding, a fifth of
+        # the answers repeat one sentence until max tokens, all of them wrong
+        "eval_args": {"gsm8k": ["--chat-template-kwarg", "enable_thinking=false"]},
         # EAGLE verify steps of 4 rows a request: 8 requests fill the 32-row width
         "concurrency": [1, 2, 4, 8],
         "gate_concurrency": [1, 8],
@@ -500,7 +541,8 @@ MODELS = {
         "nightly": True,
         # set from the first weekly report
         "baseline": {},
-        "packages": ["qwen38_flash_next"],
+        # qwen4_exp: the family spec SGLang registers for its architecture
+        "packages": ["qwen38_flash_next", "qwen4_exp"],
         "tp": 1,
         "paths": {
             "QWEN38_FLASH_NEXT_MODEL_PATH": f"{HF}/amd/Qwen3.8-Flash-Next-Quark-MXFP4-AttnFP8-PLEFP8"
@@ -508,11 +550,31 @@ MODELS = {
         "recipe": ("qwen38_flash_next_server", "ARGS"),
         "kernel_tests": ["test/kernels/test_qwen38_flash_next_launches.py"],
         "e2e_tests": ["test/e2e/test_qwen38_flash_next_server.py"],
+        # about 1.7x a healthy run of the whole file in the CI, each server compiling
+        # its launches cold
+        "server_tests_timeout": 180 * 60,
         "microbench": [],
         "evals": TEXT_EVALS,
         # NEXTN verify steps of 4 rows a request, up to 8 requests
         "concurrency": [1, 2, 4, 8, 16],
         "gate_concurrency": [1, 8],
+    },
+    "qwen4_35b_a3b": {
+        "name": "Qwen4-35B-A3B (BF16)",
+        "packages": ["qwen4_35b_a3b", "qwen4_exp"],
+        "tp": 1,
+        "paths": {"QWEN4_35B_A3B_MODEL_PATH": f"{HF}/Qwen/Qwen4-35B-A3B-1118"},
+        "recipe": ("qwen4_35b_a3b_mtp_server", "ARGS"),
+        "kernel_tests": ["test/kernels/test_qwen4_35b_a3b_launches.py"],
+        # no serving tests yet: the recipe's server runs the accuracy and speed
+        # tests
+        "e2e_tests": [],
+        "microbench": [],
+        "evals": TEXT_EVALS,
+        # EAGLE verify steps of 4 rows a request, up to 6 requests; 8 runs
+        # SGLang's forward
+        "concurrency": [1, 2, 4, 8],
+        "gate_concurrency": [1, 4],
     },
     "muse_spark": {
         "name": "Muse-Spark",
@@ -521,7 +583,8 @@ MODELS = {
         "weekly": True,
         "packages": ["muse_spark"],
         "tp": 8,
-        # no serving recipe under test/e2e yet
+        # no checkpoint staged; the one recipe, the opt-in TLX implementation's
+        # (test/e2e/muse_spark_tlx_server.py), is run by hand
         "paths": {},
         "kernel_tests": [
             "test/kernels/test_muse_spark_k1.py",
@@ -533,6 +596,9 @@ MODELS = {
             "test/kernels/test_muse_spark_dattn.py",
             "test/kernels/test_muse_spark_dhalf.py",
             "test/kernels/test_muse_spark_dmlp.py",
+            # the TLX decode layer launch: against SGLang's ops, graph replay, fail-stop
+            "test/kernels/test_muse_spark_tlx_layer.py",
+            "test/kernels/test_muse_spark_tlx_fault.py",
         ],
         "e2e_tests": [],
         "microbench": [],
@@ -552,18 +618,35 @@ if __name__ == "__main__":
     # `python3 models.py checkpoints`: every supported checkpoint, one a line
     elif sys.argv[1:] == ["checkpoints"]:
         print("\n".join(CHECKPOINTS))
-    # `python3 models.py nightly|weekly`: the run's matrix, as JSON. The weekly run
-    # has the nightly's models and those marked ``weekly`` (weekly run only), all
-    # in full; the nightly runs each model at its ``nightly_tier``.
-    elif sys.argv[1:] in (["nightly"], ["weekly"]):
+    # `python3 models.py nightly|weekly [--models a,b] [--speed]`: the
+    # run's matrix, as JSON: [{model, checks}], the checks comma-separated. Without
+    # --models: `common`, the models marked ``nightly`` and, in the weekly run,
+    # those marked ``weekly``.
+    elif sys.argv[1:2] in (["nightly"], ["weekly"]):
+        import argparse
         import json
 
-        weekly = sys.argv[1] == "weekly"
-        matrix = [{"model": "common", "tier": "full"}] + [
-            {"model": k, "tier": "full" if weekly else nightly_tier(m)}
+        ap = argparse.ArgumentParser()
+        ap.add_argument("run")
+        ap.add_argument("--models", default="")
+        ap.add_argument("--speed", action="store_true")
+        a = ap.parse_args()
+        keys = [k.strip() for k in a.models.split(",") if k.strip()]
+        unknown = [k for k in keys if k not in MODELS and k != "common"]
+        if unknown:
+            sys.exit(f"unknown models {unknown}; known: common, {sorted(MODELS)}")
+        keys = keys or ["common"] + [
+            k
             for k, m in MODELS.items()
-            if m.get("nightly") or (weekly and m.get("weekly"))
+            if m.get("nightly") or (a.run == "weekly" and m.get("weekly"))
+        ]
+        matrix = [
+            {"model": k, "checks": ",".join(checks_for(k, a.run, a.speed))}
+            for k in keys
         ]
         print(json.dumps(matrix))
     else:
-        sys.exit("usage: models.py paths MODEL | checkpoints | nightly | weekly")
+        sys.exit(
+            "usage: models.py paths MODEL | checkpoints"
+            " | nightly|weekly [--models a,b] [--speed]"
+        )

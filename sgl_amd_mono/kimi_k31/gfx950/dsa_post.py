@@ -44,6 +44,7 @@ from sgl_amd_mono.kimi_k31.gfx950.stages.tile_mma import (
     RW,
     mma_tile,
     pad_units,
+    w_preload,
 )
 from sgl_amd_mono.kimi_k31.opt import (
     OPT_GRAM_CACHE,
@@ -390,10 +391,13 @@ def dsa_post(
         columns n0 .. n0 + bn_ end at ``nlim`` (a router tile: mf.L0)."""
         tid = env["tid"]
         m0 = fx.Int32(0)
+        a6 = ka("wf", "cnt", "scratch")
+        wpre = w_preload(
+            tid, a6.wf, H, nlim, n0, sk * ktf, ktf, gf.bm, bn_, DEPTH, wrow_f
+        )
         post._front_wait(
             env["co"], m0, gf.bm, m, (sk * ktf) // SL, nown_f, False, None, False
         )
-        a6 = ka("wf", "cnt", "scratch")
         fbuf = env["sp"](a6, "fbuf")
         mma_tile(
             tid,
@@ -418,6 +422,7 @@ def dsa_post(
             atomic_lin(fbuf, nf, n0, m, nlim, False),
             env["cl"],
             wrow=wrow_f,
+            wpre=wpre,
             pad_skip=ps_f,
         )
         _arrive_all(
@@ -654,10 +659,23 @@ def dsa_post(
                     tile = task // gf.ks
                     m0 = (tile // tnf) * gf.bm
                     n0 = (tile % tnf) * gf.bn
+                    a6 = ka("wf", "cnt", "scratch")
+                    wpre = w_preload(
+                        tid,
+                        a6.wf,
+                        H,
+                        nf,
+                        n0,
+                        sk * ktf,
+                        ktf,
+                        gf.bm,
+                        gf.bn,
+                        DEPTH,
+                        wrow_f,
+                    )
                     post._front_wait(
                         co, m0, gf.bm, m, (sk * ktf) // SL, nown_f, False, None, False
                     )
-                    a6 = ka("wf", "cnt", "scratch")
                     fbuf = sp(a6, "fbuf")
                     mma_tile(
                         tid,
@@ -682,6 +700,7 @@ def dsa_post(
                         atomic_lin(fbuf, nf, n0, m, nf, False),
                         cl,
                         wrow=wrow_f,
+                        wpre=wpre,
                         pad_skip=ps_f,
                     )
                     _arrive_all(
@@ -884,6 +903,9 @@ def dsa_post(
                 m0 = (task // tns) * gs.bm
                 n0 = (task % tns) * gs.bn
                 rows = fx.min(m0 + gs.bm, m) - m0
+                wpre = w_preload(
+                    tid, a9.w_sd, mf.SI, H, n0, 0, mf.SI, gs.bm, gs.bn, DEPTH
+                )
                 if tid < rows:
                     cf["poll"]([(hmark, m0 + tid, 1)])
                 gpu.barrier()
@@ -910,6 +932,7 @@ def dsa_post(
                     None,
                     cl,
                     CM_DEV,
+                    wpre=wpre,
                     pad_skip=ps_s,
                 )
             stamp(timeline, tls, tid, 7)

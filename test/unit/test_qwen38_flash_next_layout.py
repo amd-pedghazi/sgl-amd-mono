@@ -1,7 +1,7 @@
 """The layout contract between the Qwen3.8-Flash-Next launches and SGLang's AITER
-weight layouts, on CPU: the kernel reads SGLang's MXFP4 FusedMoE params and FP8
-projection weights in place, so it hard-codes AITER's ``shuffle_weight(w, (16, 16))``
-and ``e8m0_shuffle`` storage orders and FusedMoE's padded intermediate width. The
+weight layouts, on CPU: the kernel reads SGLang's MXFP4 and block-FP8 FusedMoE
+params in place, so it hard-codes AITER's ``shuffle_weight(w, (16, 16))``
+and MXFP4's ``e8m0_shuffle`` storage order and padded intermediate width. The
 packing's un-shuffles must invert AITER's shuffles exactly, and its layout constants
 must match SGLang's AITER MoE weight sizes."""
 
@@ -53,6 +53,19 @@ def test_moe_padding_matches_fusedmoe():
     assert LY.UP_TILE0 * 16 == LY.MOE_INTER_PAD
     assert LY.GU_BYTES == 2 * LY.MOE_INTER_PAD * HIDDEN // 2
     assert LY.DN_BYTES == HIDDEN * LY.MOE_INTER_PAD // 2
+
+
+def test_native_fp8_does_not_pad_the_tp1_intermediate_width():
+    from sglang.srt.layers.moe.utils import get_moe_weight_sizes
+
+    w13, w2, padded = get_moe_weight_sizes(
+        MOE_INTER, is_concat=True, is_packed=False, is_aiter_moe=True
+    )
+    assert (w13, w2, padded) == (1280, 640, False)
+    assert LY.FP8_GU_BYTES == w13 * HIDDEN
+    assert LY.FP8_DN_BYTES == HIDDEN * w2
+    assert LY.FP8_GU_SCALE == (w13 // 128, HIDDEN // 128)
+    assert LY.FP8_DN_SCALE == (HIDDEN // 128, w2 // 128)
 
 
 def test_unshuffle_moe_expert_inverts_fusedmoe_layout():

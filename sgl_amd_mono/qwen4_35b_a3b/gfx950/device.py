@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Qwen3.8-Flash-Next's device helpers that ``sgl_amd_mono.common`` does not hold:
-the guarded wait of a one-GPU launch."""
+"""Qwen4-35B-A3B's device helpers that ``sgl_amd_mono.common`` does not hold: the
+guarded wait of a one-GPU launch."""
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx

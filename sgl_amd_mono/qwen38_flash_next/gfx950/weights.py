@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """The layer views the Qwen3.8-Flash-Next launches read, from SGLang's params.
 
-The MXFP4 experts (FusedMoE w13 / w2, AITER's (16, 16) shuffle, the shared expert
-fused at index 512) and the FP8 projections AITER pre-shuffles are read in place.
+Both expert formats (FusedMoE w13 / w2, AITER's (16, 16) shuffle, the shared expert
+fused at index 512) are read in place, as are the native FP8 checkpoint's row-major
+BF16 projections and the Quark checkpoint's AITER-shuffled FP8 projections.
 The small bf16 tensors (hyper-connection norms and mixers, GDN norms, q / k norms,
 router, PLE) are SGLang's params too: the views pack the ones the kernel reads in
 its MFMA tile layout, and every pack is a copy logged in ``copies``. Each pointer
@@ -24,6 +25,7 @@ from .config import (
     HC_DIM,
     HC_LOWRANK,
     HIDDEN,
+    MOE_INTER,
     N_EXPERTS,
 )
 
@@ -31,6 +33,11 @@ from .config import (
 # parameter, ``"x"``: a string literal); test/unit/test_contract.py pins them.
 SGLANG_READS = {
     "srt/layers/quantization/fp8_utils.py": ("use_aiter_bpreshuffle_gemm",),
+    "srt/layers/quantization/fp8.py": (
+        "w13_weight_scale_inv",
+        "w2_weight_scale_inv",
+        "_aiter_gate_up_interleaved",
+    ),
     "srt/layers/moe/fused_moe_triton/layer.py": (
         "num_fused_shared_experts",
         "moe_runner_config",
@@ -203,8 +210,8 @@ def _tensor_reason(t, shape, dtypes, what: str) -> Optional[str]:
     return None
 
 
-def moe_reasons(experts) -> list[str]:
-    """What the kernel assumes of SGLang's MXFP4 FusedMoE params."""
+def moe_reasons(experts, *, block_fp8: bool = False) -> list[str]:
+    """What the kernel assumes of SGLang's FusedMoE params."""
     reasons = []
     if getattr(experts, "num_fused_shared_experts", 0) != 1:
         reasons.append(
@@ -215,35 +222,59 @@ def moe_reasons(experts) -> list[str]:
     if activation not in (None, "silu"):
         # SiTU reorders w13 into AITER's gate / up interleaved layout
         reasons.append(f"expert activation {activation!r}, the kernel runs silu")
+    if block_fp8 and getattr(experts, "_aiter_gate_up_interleaved", False):
+        reasons.append("the block-FP8 kernel reads separate gate and up rows")
     E, IP = N_EXPERTS + 1, LY.MOE_INTER_PAD
-    for name, shape in (
-        ("w13_weight", (E, 2 * IP, HIDDEN // 2)),
-        ("w2_weight", (E, HIDDEN, IP // 2)),
-        ("w13_weight_scale", (E, 2 * IP, LY.GU_SGROUPS)),
-        ("w2_weight_scale", (E, HIDDEN, LY.DN_SGROUPS)),
-    ):
+    shapes = (
+        (
+            ("w13_weight", (E, 2 * MOE_INTER, HIDDEN)),
+            ("w2_weight", (E, HIDDEN, MOE_INTER)),
+            ("w13_weight_scale_inv", (E, *LY.FP8_GU_SCALE)),
+            ("w2_weight_scale_inv", (E, *LY.FP8_DN_SCALE)),
+        )
+        if block_fp8
+        else (
+            ("w13_weight", (E, 2 * IP, HIDDEN // 2)),
+            ("w2_weight", (E, HIDDEN, IP // 2)),
+            ("w13_weight_scale", (E, 2 * IP, LY.GU_SGROUPS)),
+            ("w2_weight_scale", (E, HIDDEN, LY.DN_SGROUPS)),
+        )
+    )
+    for name, shape in shapes:
         t = _get(experts, name)
-        # the scales are E8M0 bytes, whichever 1-byte dtype holds them
-        scale = name.endswith("_scale") and isinstance(t, torch.Tensor)
-        ok = (t.dtype,) if scale and t.element_size() == 1 else (torch.uint8,)
-        why = _tensor_reason(t, shape, ok, f"experts.{name}")
+        is_weight = name.endswith("_weight")
+        if block_fp8:
+            dtype = torch.float8_e4m3fn if is_weight else torch.float32
+        elif not is_weight and isinstance(t, torch.Tensor) and t.element_size() == 1:
+            dtype = t.dtype  # E8M0 bytes, whichever 1-byte dtype holds them
+        else:
+            dtype = torch.uint8
+        why = _tensor_reason(t, shape, (dtype,), f"experts.{name}")
         if why is not None:
             reasons.append(why)
-        elif name.endswith("_weight") and not getattr(
-            _attr(experts, name), "is_shuffled", False
-        ):
+        elif is_weight and not getattr(_attr(experts, name), "is_shuffled", False):
             reasons.append(
                 f"experts.{name} is not in AITER's (16, 16) shuffle (SGLANG_USE_AITER "
-                "on gfx950 shuffles MXFP4 experts at load)"
+                "on gfx950 shuffles the supported expert weights at load)"
             )
     return reasons
 
 
-def proj_reasons(layer, table: dict) -> list[str]:
-    """What the kernel assumes of SGLang's Quark W8A8 FP8 per-channel linears."""
+def proj_reasons(layer, table: dict, *, block_fp8: bool = False) -> list[str]:
+    """What the kernel assumes of SGLang's attention and GDN linears."""
     reasons = []
-    for _, (name, rows, k) in table.items():
+    for key, (name, rows, k) in table.items():
         w = _get(layer, f"{name}.weight")
+        if block_fp8:
+            n = 2 * GDN_HV if key == "ba" else rows
+            why = _tensor_reason(w, (n, k), (_BF16,), f"{name}.weight")
+            if why is not None:
+                reasons.append(why)
+            elif getattr(_attr(layer, f"{name}.weight"), "is_shuffled", False):
+                reasons.append(
+                    f"{name}.weight is shuffled; the kernel reads row-major BF16"
+                )
+            continue
         sc = _get(layer, f"{name}.weight_scale")
         if not isinstance(w, torch.Tensor):
             reasons.append(f"no {name}.weight")
@@ -282,12 +313,14 @@ def small_reasons(layer, kind: str, ple: bool) -> list[str]:
     ]
 
 
-def layer_reasons(layer, i: int, kind: str) -> list[str]:
+def layer_reasons(layer, i: int, kind: str, *, block_fp8: bool = False) -> list[str]:
     """Every assumption the kernel makes of decoder layer ``i`` (a ``kind`` layer),
     as "layer i: ..." reasons; none raises."""
     mlp = getattr(layer, "mlp", None)
-    reasons = moe_reasons(getattr(mlp, "experts", None))
-    reasons += proj_reasons(layer, GDN_PROJ if kind == "gdn" else QSA_PROJ)
+    reasons = moe_reasons(getattr(mlp, "experts", None), block_fp8=block_fp8)
+    reasons += proj_reasons(
+        layer, GDN_PROJ if kind == "gdn" else QSA_PROJ, block_fp8=block_fp8
+    )
     reasons += small_reasons(layer, kind, ple=getattr(layer, "ple", None) is not None)
     return [f"layer {i}: {why}" for why in reasons]
 
@@ -303,24 +336,31 @@ def mixer_reasons(mixer) -> list[str]:
 
 
 # ---------------------------------------------------------------- views
-def moe_params(experts) -> dict:
-    """SGLang's FusedMoE params (AITER MXFP4 layout), read in place."""
-    m = {
-        "gu": experts.w13_weight.data,
-        "gu_s": experts.w13_weight_scale.data.view(torch.uint8),
-        "dn": experts.w2_weight.data,
-        "dn_s": experts.w2_weight_scale.data.view(torch.uint8),
-    }
-    packing.check_moe_params(m)
+def moe_params(experts, *, block_fp8: bool = False) -> dict:
+    """SGLang's AITER-shuffled FusedMoE params, read in place."""
+    gu, dn = experts.w13_weight.data, experts.w2_weight.data
+    if block_fp8:
+        gu_s = experts.w13_weight_scale_inv.data
+        dn_s = experts.w2_weight_scale_inv.data
+    else:
+        gu_s = experts.w13_weight_scale.data.view(torch.uint8)
+        dn_s = experts.w2_weight_scale.data.view(torch.uint8)
+    m = {"gu": gu, "gu_s": gu_s, "dn": dn, "dn_s": dn_s}
+    if not block_fp8:
+        packing.check_moe_params(m)
     return m
 
 
-def proj_params(layer, table: dict) -> dict:
-    """SGLang's Quark W8A8 FP8 per-channel params of a decoder layer -> {kernel name:
-    (weight [rows, K] in AITER's shuffle_weight (16, 16) layout, f32 scale [rows])}.
-    The ones SGLang keeps AITER-shuffled are read in place; the narrow ones it keeps
-    row-major (N not a multiple of 64: use_aiter_bpreshuffle_gemm) are a zero-padded,
-    shuffled copy with unit scales on the pad rows."""
+def proj_params(layer, table: dict, *, block_fp8: bool = False) -> dict:
+    """The layer's (weight, scale) pairs, or (row-major BF16 weight, None).
+
+    Quark's linears use AITER's (16, 16) shuffle. Its narrow b/a projection is
+    kept row-major by SGLang, so it needs a padded shuffled copy."""
+    if block_fp8:
+        return {
+            key: (_get(layer, f"{name}.weight"), None)
+            for key, (name, _, _) in table.items()
+        }
     from aiter.ops.shuffle import shuffle_weight
     from sglang.srt.layers.quantization.fp8_utils import use_aiter_bpreshuffle_gemm
 
@@ -371,13 +411,17 @@ def param_ptrs(model) -> set:
     return {p.data_ptr() for p in model.parameters()}
 
 
-def layer_views(layer, i: int, kind: str, copies: dict, params: set) -> dict:
+def layer_views(
+    layer, i: int, kind: str, copies: dict, params: set, *, block_fp8: bool = False
+) -> dict:
     """Decoder layer ``i``'s packed views (``packing.pack_gdn_layer`` /
     ``pack_qsa_layer``), with its PLE views under "ple" when it carries PLE."""
     ple = getattr(layer, "ple", None) is not None
     lw = checkpoint_dict(layer, kind, ple)
-    moe = moe_params(layer.mlp.experts)
-    proj = proj_params(layer, GDN_PROJ if kind == "gdn" else QSA_PROJ)
+    moe = moe_params(layer.mlp.experts, block_fp8=block_fp8)
+    proj = proj_params(
+        layer, GDN_PROJ if kind == "gdn" else QSA_PROJ, block_fp8=block_fp8
+    )
     if kind == "gdn":
         views = packing.pack_gdn_layer(lw, moe=moe, proj=proj)
     else:
@@ -451,13 +495,13 @@ _MTP_FUSION = {
 }
 
 
-def mtp_reasons(lm) -> list[str]:
+def mtp_reasons(lm, *, block_fp8: bool = False) -> list[str]:
     """What the draft launch assumes of SGLang's ``Qwen4ExpForCausalLMMTP``: its QSA
     layer, its input fusion (separate embedding / hidden projections) and its mixer."""
     layers = getattr(getattr(lm, "model", None), "layers", None)
     if layers is None or len(layers) != 1:
         return ["the MTP draft must hold one decoder layer"]
-    reasons = layer_reasons(layers[0], 0, "qsa")
+    reasons = layer_reasons(layers[0], 0, "qsa", block_fp8=block_fp8)
     reasons += [
         f"MTP input fusion: {why}"
         for name, shape in _MTP_FUSION.items()
@@ -467,7 +511,7 @@ def mtp_reasons(lm) -> list[str]:
     return reasons
 
 
-def mtp_views(lm, copies: dict, params: set) -> dict:
+def mtp_views(lm, copies: dict, params: set, *, block_fp8: bool = False) -> dict:
     """The MTP draft's packed views (``packing.pack_mtp``)."""
     layer = lm.model.layers[0]
     lw = {f"layers.0.{k}": v for k, v in checkpoint_dict(layer, "qsa", False).items()}
@@ -476,7 +520,9 @@ def mtp_views(lm, copies: dict, params: set) -> dict:
     for name in ("hc_norm", "input_mix_weight_down", "input_mix_weight_up"):
         lw[f"hyper_connection_mixer.{name}.weight"] = _get(mixer, f"{name}.weight")
     views = packing.pack_mtp(
-        lw, moe=moe_params(layer.mlp.experts), proj=proj_params(layer, QSA_PROJ)
+        lw,
+        moe=moe_params(layer.mlp.experts, block_fp8=block_fp8),
+        proj=proj_params(layer, QSA_PROJ, block_fp8=block_fp8),
     )
     _log_copies(copies, "mtp packed", (), views, params)
     return views

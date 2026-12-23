@@ -482,11 +482,17 @@ class Model:
 
 def rows_of(width: int, rowset: str):
     """A width's rows (positions, requests): ``p0`` one request a row at
-    POSITIONS; ``p1`` the same with the last row a pad row; ``v4`` verify rows,
-    4 a request (as MTP's), request r's rows from POSITIONS[r] on."""
-    if rowset == "v4":
-        reqs = [s // 4 for s in range(width)]
-        return [POSITIONS[r] + s % 4 for s, r in enumerate(reqs)], reqs
+    POSITIONS; ``p1`` the same with the last row a pad row; ``vN`` verify rows,
+    N a request (as MTP's), request r's rows from POSITIONS[r] on.
+    ``vNpM`` adds M pad rows after the live verify rows."""
+    if rowset.startswith("v"):
+        chain, _, padding = rowset[1:].partition("p")
+        tokens, pad = int(chain), int(padding or 0)
+        reqs = [s // tokens for s in range(width - pad)]
+        return (
+            [POSITIONS[r] + s % tokens for s, r in enumerate(reqs)] + [None] * pad,
+            reqs + [0] * pad,
+        )
     pad = int(rowset[1:])
     live = width - pad
     if live > len(POSITIONS):
@@ -943,7 +949,7 @@ def main() -> int:
         default="shared",
     )
     ap.add_argument("--rows", default="2,4,8", help="comma-separated widths")
-    ap.add_argument("--rowsets", default="p0", help="comma-separated: p0, p1, v4")
+    ap.add_argument("--rowsets", default="p0", help="e.g. p0,p1,v4,v6,v6p2")
     ap.add_argument("--launches", type=int, default=3, help="launches a step")
     ap.add_argument("--steps", type=int, default=3)
     ap.add_argument("--kv", choices=("bf16", "fp8"), default="bf16")
@@ -1007,6 +1013,7 @@ def main() -> int:
             args,
             head=head,
             similar=args.similar,
+            raw=args.check_dense,
         )
         name = f"{args.kv}-{args.kind}/w{W}{rowset}"
         if args.dump:

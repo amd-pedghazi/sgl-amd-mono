@@ -161,7 +161,8 @@ SGLANG_READS = {
         # the request-scoped ring, which prepare() declines
         "replayssm_request_ring",
     ),
-    "srt/runtime_context.py": ("get_exec",),
+    "srt/runtime_context.py": ("get_exec", "get_spec"),
+    "srt/arg_groups/fields/spec.py": ("speculative_algorithm",),
     # the server configuration K1's state handling rules out
     "srt/arg_groups/fields/exec_.py": ("enable_linear_replayssm_spec",),
     # the KDA state dtype SGLang allocates: SGLANG_MAMBA_SSM_DTYPE, which
@@ -450,7 +451,7 @@ def _in_proj_operands(attn):
 
 
 def _k1_operands(attn):
-    """``_in_proj_operands`` as K1 reads them: under ``spec.TILED`` a bf16 in_proj
+    """``_in_proj_operands`` as K1 reads them: under ``spec.tiled_enabled()`` a bf16 in_proj
     as a ``wfmt.BF16_TILED`` copy (cached on the module). A copy, and only
     here: SGLang's own GEMMs and kimi_k31's wide path read the row-major
     weight."""
@@ -459,7 +460,7 @@ def _k1_operands(attn):
     from sgl_amd_mono.kimi_k3.gfx950.attention import kda
     from sgl_amd_mono.kimi_k3.gfx950.stages import wfmt
 
-    if not spec.TILED or ops[0] != kda.W_BF16:
+    if not spec.tiled_enabled() or ops[0] != kda.W_BF16:
         return ops
     tiled = getattr(attn, "_sgl_amd_mono_k1_tiled", None)
     if tiled is None:
@@ -504,10 +505,15 @@ def build(layer, i: int, rows: int) -> Optional[K1Layer]:
     """This layer's K1 build key at one launch width, or None when K1 does not
     take it. The weights are read in place; the conv row is filled in by
     ``build_batch``, which allocates every layer's in one buffer."""
+    from sglang.srt.runtime_context import get_spec
+
+    # Plain decode never provides the speculative state that prepare needs.
+    # Decline before allocating a tiled in-projection for each KDA layer.
+    if not _is_kda_layer(layer) or get_spec().speculative_algorithm is None:
+        return None
+
     from sgl_amd_mono.kimi_k3.gfx950.attention import kda
 
-    if not _is_kda_layer(layer):
-        return None  # a full-attention layer, not a refusal
     attn = layer.self_attn
     state_bf16, reasons = _state_config()
     operands, layer_reasons = _unsupported_reasons(attn)

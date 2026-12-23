@@ -3,7 +3,9 @@
 sgl-project/sglang#43949).
 
 Every layer is one launch for the whole decoder layer (``gfx950/kernel.py``); the
-dense layers 0 to 2 run the FP8 SwiGLU MLP in place of the MoE. Layer 0 takes the
+dense layers 0 to 2 run the FP8 SwiGLU MLP in place of the MoE. It serves the Quark
+checkpoint (MXFP4 experts) or the block-FP8 one (FP8 experts with 128 x 128 scales);
+the rest of the layer is block FP8 in both. Layer 0 takes the
 step's tokens (SGLang's embedding is not run) and writes the step's tables. Between
 layers the forward hands on ``_Owed`` (x, residual, post, comb): the kernel owes
 each layer's FFN post to the next layer's seam. After the last layer the tail launch
@@ -20,6 +22,11 @@ The kernels read SGLang's weights in place, except the copies logged at startup:
 the router packed for the MFMA tiles and its bias in f32, W_UK^T from kv_b_proj, the indexer's
 wk | weights_proj in bf16, the o_norm weight in f32, and the shared expert packed
 as one AITER expert where SGLang keeps it apart (TP2).
+
+A server with ``--enable-linear-replayssm-spec`` runs the wide launch instead
+(``wide_spec``): its MTP verify steps of more than 16 rows, on SGLang's ReplaySSM
+ring, which the launches above exclude (their verify scratch). The spec takes both
+launches' widths; the one a server does not run hands its steps to SGLang's forward.
 """
 
 from __future__ import annotations
@@ -51,8 +58,11 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
 
 from sgl_amd_mono.common.plan import BLOCKS
 from sgl_amd_mono.glm53_flash import (
-    HF_CONFIG,
-    LINEAR_ATTN_CONFIG,
+    checkpoint_reasons,
+    state_dtypes,
+    state_reasons,
+    wide,
+    wide_spec,
 )
 
 # kernel widths; a step of fewer rows runs at the next width, the rest pad rows
@@ -78,18 +88,21 @@ def _width(rows: int) -> int:
 SGLANG_READS = {
     "srt/arg_groups/fields/*.py": (
         "page_size",
+        "kv_cache_dtype",
         "enable_linear_replayssm",
         "enable_linear_replayssm_spec",
         "speculative_algorithm",
         "speculative_eagle_topk",
         "speculative_num_steps",
         "speculative_num_draft_tokens",
+        "enable_unified_memory",
         "linear_attn_backend",
         "linear_attn_decode_backend",
         "linear_attn_verify_backend",
         "enable_hisparse",
         "expert_distribution_recorder_mode",
         "watchdog_timeout",
+        "kv_cache_dtype",
     ),
     "srt/configs/glm5_next.py": (
         "num_hidden_layers",
@@ -97,7 +110,6 @@ SGLANG_READS = {
         "moe_layer_freq",
         "linear_attn_config",
     ),
-    "srt/configs/mamba_utils.py": ("mamba2_state_dtype",),
     "srt/environ.py": (
         "SGLANG_SIMULATE_UNIFORM_EXPERTS",
         "SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS",
@@ -111,17 +123,17 @@ SGLANG_READS = {
     "srt/layers/attention/hybrid_linear_attn_backend.py": (
         "full_attn_backend",
         "linear_attn_backend",
-        "_track_mamba_state_decode",
-        "_track_mamba_state_decode(forward_batch)",
-        "_track_mamba_state_decode(conv_states)",
-        "_track_mamba_state_decode(ssm_states)",
-        "_track_mamba_state_decode(cache_indices)",
-        "_track_mamba_state_decode(layer_id)",
+        "track_mamba_state_decode",
+        "track_mamba_state_decode(forward_batch)",
+        "track_mamba_state_decode(conv_states)",
+        "track_mamba_state_decode(ssm_states)",
+        "track_mamba_state_decode(cache_indices)",
+        "track_mamba_state_decode(layer_id)",
         "state_layer_cache",
     ),
     "srt/layers/attention/mamba/mamba2_metadata.py": ("mamba_cache_indices",),
     # fused accept: the verify kernel seeds from the accepted step, not the state
-    "srt/layers/attention/linear/kda_backend.py": ("accept_lens_pool",),
+    "srt/layers/attention/linear/kda_backend.py": ("accept_count",),
     "srt/layers/layer_boundary/__init__.py": ("get_attn_tp_context",),
     "srt/layers/layer_boundary/adapters/attention.py": ("maybe_input_scattered",),
     "srt/layers/layer_boundary/residual/batch.py": ("start", "clear"),
@@ -191,6 +203,8 @@ SGLANG_READS = {
     "srt/arg_groups/speculative_hook.py": ('"EAGLE"', '"NEXTN"'),
     "srt/runtime_context.py": (
         "get_device",
+        "get_exec",
+        "get_model",
         "get_parallel",
         "get_spec",
         "process_model_config",
@@ -256,13 +270,22 @@ def _dense(config, i: int) -> bool:
     return i < _text(config).first_k_dense_replace
 
 
-def _state_dtypes():
-    """The KDA state pool's dtypes. GLM-5.3-Flash's cache params name no dtype, so
-    SGLang allocates the pool with ``mamba2_state_dtype(None)``: ``--mamba-ssm-dtype``,
-    never a ``mamba_ssm_dtype`` in the checkpoint's config."""
-    from sglang.srt.configs.mamba_utils import mamba2_state_dtype
+def _replayssm_spec() -> bool:
+    """Whether this server's MTP verifies on SGLang's ReplaySSM ring, which the wide
+    launch serves and the narrow launches exclude."""
+    from sglang.srt.runtime_context import get_exec
 
-    return mamba2_state_dtype(None)
+    return bool(get_exec().mamba.enable_linear_replayssm_spec)
+
+
+# The narrow launches' server args (the wide launch does not need them)
+_NARROW_ARGS = {
+    "kv_cache_dtype": ("auto", "bfloat16", "fp8_e4m3"),
+    # the launch updates the KDA state in place; ReplaySSM defers it to a ring
+    "enable_linear_replayssm": (False,),
+    # HiSparse maps the logical KV slots to device rows; the kernels write raw slots
+    "enable_hisparse": (False,),
+}
 
 
 def _config_disable_reasons(cfg, hf_config) -> list[str]:
@@ -270,26 +293,15 @@ def _config_disable_reasons(cfg, hf_config) -> list[str]:
         aiter_can_use_preshuffle_paged_mqa,
     )
 
-    text = _text(hf_config)
-    reasons = [
-        f"needs GLM-5.3-Flash's {key} = {want!r}, got {getattr(text, key, None)!r}"
-        for key, want in HF_CONFIG.items()
-        if getattr(text, key, None) != want
-    ]
-    linear = getattr(text, "linear_attn_config", None) or {}
+    if cfg.enable_linear_replayssm_spec:
+        return wide_spec.config_disable_reasons(cfg, hf_config)
+    reasons = checkpoint_reasons(hf_config)
     reasons += [
-        f"needs GLM-5.3-Flash's linear_attn_config {key} = {want!r}"
-        for key, want in LINEAR_ATTN_CONFIG.items()
-        if linear.get(key) != want
+        f"{arg} {getattr(cfg, arg)!r} is not one of {list(ok)}"
+        for arg, ok in _NARROW_ARGS.items()
+        if getattr(cfg, arg) not in ok
     ]
-    dtypes = _state_dtypes()
-    if dtypes.temporal not in (torch.float32, torch.bfloat16) or (
-        dtypes.conv != torch.bfloat16
-    ):
-        reasons.append(
-            f"needs the KDA state in f32 or bf16 and its conv state in bf16, got "
-            f"{dtypes.temporal} and {dtypes.conv}"
-        )
+    reasons += state_reasons(state_dtypes())
     if cfg.page_size not in (None, PAGE_SIZE):
         reasons.append(
             f"--page-size {cfg.page_size}: the kpool caches need {PAGE_SIZE}"
@@ -312,16 +324,36 @@ def _config_disable_reasons(cfg, hf_config) -> list[str]:
             "MTP with the FlashInfer KDA verify backend fuses the accept, leaving "
             "the KDA state a verify launch reads uncommitted"
         )
+    # unified memory keeps the verify scratch per request unit; a verify launch
+    # writes request r's to row r
+    if cfg.speculative_algorithm is not None and cfg.enable_unified_memory:
+        reasons.append(
+            "MTP with --enable-unified-memory keeps the verify scratch per request "
+            "unit; a verify launch writes it at the request's batch position"
+        )
     if not aiter_can_use_preshuffle_paged_mqa():
         reasons.append(
             "needs the index cache in AITER's preshuffled layout, which the kernels "
             "write; without AITER's preshuffle paged MQA, SGLang keeps it row-major"
         )
-    quant = (getattr(hf_config, "quantization_config", None) or {}).get("quant_method")
-    if quant != "quark":
+    qc = getattr(hf_config, "quantization_config", None) or {}
+    quant = qc.get("quant_method")
+    block = qc.get("weight_block_size")
+    if quant == "fp8" and (
+        block is None
+        or list(block) != [128, 128]
+        or qc.get("fmt", "e4m3") != "e4m3"
+        or qc.get("activation_scheme", "dynamic") != "dynamic"
+    ):
         reasons.append(
-            f"needs a Quark checkpoint (MXFP4 experts, FP8 block-128 attention), got "
-            f"{quant!r}"
+            f"needs a block-FP8 checkpoint with 128 x 128 E4M3 blocks and dynamic "
+            f"activations, got weight_block_size {block!r}, fmt {qc.get('fmt')!r}, "
+            f"activation_scheme {qc.get('activation_scheme')!r}"
+        )
+    elif quant not in ("quark", "fp8"):
+        reasons.append(
+            f"needs a Quark checkpoint (MXFP4 experts, FP8 block-128 attention) or a "
+            f"block-FP8 one (128 x 128), got {quant!r}"
         )
     if importlib.util.find_spec("flydsl") is None:
         reasons.append("needs FlyDSL")
@@ -338,6 +370,8 @@ def _model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
         head_weights,
     )
 
+    if _replayssm_spec():
+        return wide_spec.model_disable_reasons(model, hf_config, copies)
     tp = get_parallel().tp_size
     reasons = []
     if model.is_mrope_enabled:
@@ -601,7 +635,7 @@ class _Built:
             rpi = forward_batch.req_pool_indices[: S // V]
             pos = positions[:S]
             if V > 1:
-                if backend.linear_attn_backend.accept_lens_pool is not None:
+                if backend.linear_attn_backend.accept_count is not None:
                     raise RuntimeError(
                         "GLM-5.3-Flash monokernel: a verify launch reads the committed "
                         "KDA state, not the fused accept's"
@@ -642,11 +676,11 @@ class _Built:
             out = op.launch(*ins, state=L.state, state_idx=idx, step=step)
             # a verify step's states are committed after it, with their radix copy
             if V == 1:
-                backend.linear_attn_backend._track_mamba_state_decode(
+                backend.linear_attn_backend.track_mamba_state_decode(
                     forward_batch, L.state.conv_state, L.state.rec_state, slots, L.i
                 )
         else:
-            self._bind_dsa(L, V)
+            self._bind_dsa(L, V, op.rt.key.kv_fp8)
             rows, page_table = plan.state["dsa_rows"]
             out = op.launch(*ins, caches=L.caches, rows=rows, page_table=page_table)
         if checking:
@@ -721,7 +755,7 @@ class _Built:
         )
 
     @staticmethod
-    def _bind_dsa(L: _Layer, verify: int) -> None:
+    def _bind_dsa(L: _Layer, verify: int, kv_fp8: bool) -> None:
         from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
 
         from sgl_amd_mono.glm53_flash.gfx950.runner import (
@@ -748,10 +782,18 @@ class _Built:
         ):
             return
         reasons = []
-        if kv.dtype != torch.bfloat16 or kv.shape[1] < 512 or kv.stride(1) != 1:
+        # HIP TileLang / AITER / Triton: raw per-tensor E4M3 [slots, 512], no scales;
+        # bf16 is the same layout at 2 bytes a value. The kernel was built for one
+        # of them, and reads the other's bytes as its own
+        dtype = torch.float8_e4m3fn if kv_fp8 else torch.bfloat16
+        if (
+            kv.dtype != dtype
+            or (kv.shape[1] != 512 if kv_fp8 else kv.shape[1] < 512)
+            or kv.stride(1) != 1
+        ):
             reasons.append(
-                f"MLA cache {kv.dtype} {tuple(kv.shape)} {kv.stride()}, needs bf16 "
-                "[slots, >= 512] with unit stride"
+                f"MLA cache {kv.dtype} {tuple(kv.shape)} {kv.stride()}, the kernel "
+                f"needs {dtype} [slots, {'' if kv_fp8 else '>= '}512] with unit stride"
             )
         if (
             idx.dtype != torch.uint8
@@ -798,7 +840,12 @@ def _deadline(key, deadline_s: float, longest_s: int) -> float:
 
 
 def _build(model, hf_config, ctx) -> _Built:
-    from sglang.srt.runtime_context import get_parallel, get_spec, process_model_config
+    from sglang.srt.runtime_context import (
+        get_model,
+        get_parallel,
+        get_spec,
+        process_model_config,
+    )
 
     from sgl_amd_mono.common import guard
     from sgl_amd_mono.glm53_flash.gfx950.config import (
@@ -825,6 +872,8 @@ def _build(model, hf_config, ctx) -> _Built:
         layer_weights,
     )
 
+    if _replayssm_spec():
+        return wide_spec.build(model, hf_config, ctx)
     p = get_parallel()
     tp, rank = p.tp_size, p.tp_rank
     inter = GLOBAL_INTER // tp
@@ -866,6 +915,13 @@ def _build(model, hf_config, ctx) -> _Built:
             "GLM-5.3-Flash monokernel: the dense MLPs' FP8 layouts differ between layers"
         )
     dense_sh = dense_formats.pop() if dense_formats else False
+    expert_formats = {weights[i][0].fp8 for i in layers if layers[i].kind != "dense"}
+    if len(expert_formats) > 1:
+        raise ValueError(
+            "GLM-5.3-Flash monokernel: the routed experts are FP8 in some layers and "
+            "MXFP4 in others"
+        )
+    expert_fp8 = expert_formats.pop() if expert_formats else False
     # layer 0 (from the tokens) has its own runtime; the other dense layers share one
     kinds = {"embed": [0]}
     for kind in ("dense", "kda", "dsa"):
@@ -885,7 +941,8 @@ def _build(model, hf_config, ctx) -> _Built:
         if sp.speculative_algorithm is not None
         else 1
     )
-    state_bf16 = _state_dtypes().temporal == torch.bfloat16
+    state_bf16 = state_dtypes().temporal == torch.bfloat16
+    kv_fp8 = get_model().kv_cache_dtype == "fp8_e4m3"
     runtimes, heads = {}, {}
     cap = TP_MAX_ROWS.get(tp, max(WIDTHS))
     widths = sorted({_width(r) for r in ctx.widths if r <= cap})
@@ -928,6 +985,8 @@ def _build(model, hf_config, ctx) -> _Built:
                 tokens=kind == "embed",
                 verify=verify,
                 grouped=w >= GROUPED_FROM and kind not in ("dense", "embed"),
+                expert_fp8=expert_fp8 and kind not in ("dense", "embed"),
+                kv_fp8=kv_fp8 and kind == "dsa",
                 fault_site=fault_site,
                 fault_after=fault_after,
             )
@@ -966,7 +1025,11 @@ def _build(model, hf_config, ctx) -> _Built:
 SPEC = MonoSpec(
     name="glm53_flash_hip",
     devices={
-        "gfx950": DeviceLimits(widths=ROWS, tp_sizes=TP_SIZES, resident_blocks=BLOCKS)
+        "gfx950": DeviceLimits(
+            widths=ROWS + wide.widths(wide.SUPPORTED_L[0]),
+            tp_sizes=TP_SIZES,
+            resident_blocks=BLOCKS,
+        )
     },
     # decode steps, or the target's verify steps of MTP (the NextN draft runs
     # SGLang's forward)
@@ -975,17 +1038,10 @@ SPEC = MonoSpec(
         dtypes=frozenset({"bfloat16"}),
         attention_backends=frozenset({"dsa"}),
         server_args={
-            "kv_cache_dtype": frozenset({"auto", "bfloat16"}),
+            "kv_cache_dtype": frozenset({"auto", "bfloat16", "fp8_e4m3"}),
             "moe_runner_backend": frozenset({"auto", "aiter"}),
-            # the launch updates the KDA state in place; ReplaySSM defers it to a ring
-            "enable_linear_replayssm": frozenset({False}),
-            # MTP: the NextN draft's verify steps (NEXTN resolves to EAGLE); a verify
-            # launch writes every draft token's KDA state to the verify scratch,
-            # which ReplaySSM's spec mode does not keep
+            # MTP: the NextN draft's verify steps (NEXTN resolves to EAGLE)
             "speculative_algorithm": frozenset({None, "EAGLE"}),
-            "enable_linear_replayssm_spec": frozenset({False}),
-            # HiSparse maps the logical KV slots to device rows; the kernels write raw slots
-            "enable_hisparse": frozenset({False}),
             # the launches record no expert distribution, and layer 44 would record
             # outside its layer (SGLang's forward sets it per layer)
             "expert_distribution_recorder_mode": frozenset({None}),

@@ -2,7 +2,7 @@
 
     python scripts/ci/queue_status.py [--run RUN_ID] [--models "a, b"] [--dry-run]
 
-The PR test's GPU jobs share the two runners labelled ``sgl-amd-mono-mi355x`` with
+The PR test's GPU jobs share the four runners labelled ``sgl-amd-mono-mi355x`` with
 the nightly, and a run's status otherwise reads "Running: <models>" from the moment
 it is planned to the moment its last job ends, which can be most of a day: it looks
 hung while it waits. This rewrites the pending description of every PR test still
@@ -115,9 +115,11 @@ def gpu_jobs(repo, run_id):
 
 
 def model_of(job):
-    """``test (qwen38_flash_next, full)`` -> ``qwen38_flash_next``; the name otherwise."""
+    """``test (qwen38_flash_next)`` -> ``qwen38_flash_next``; the name otherwise."""
     name = job["name"]
-    return name[name.find("(") + 1 :].split(",")[0].strip() if "(" in name else name
+    # (a run from before the rename has a second word after the model: up to the comma)
+    inner = name[name.find("(") + 1 :].split(",")[0]
+    return inner.rstrip(")").strip() if "(" in name else name
 
 
 def describe(jobs, ahead, models=""):
