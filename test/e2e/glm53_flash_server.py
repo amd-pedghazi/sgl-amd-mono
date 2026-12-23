@@ -1,19 +1,23 @@
 """The GLM-5.3-Flash servers that the monokernel serving test launches: MI35x, TP4,
-decode steps, with ``MTP`` the NextN draft's verify steps, and with ``BF16_STATE``
-a bf16 KDA state."""
+decode steps, with ``MTP`` the NextN draft's verify steps, with ``BF16_STATE``
+a bf16 KDA state, and with ``WIDE_MTP`` the wide verify launch."""
 
 import os
 
 MODEL = os.environ.get("GLM_53_FLASH_MODEL_PATH", "amd/GLM-5.3-Flash-Quark-MXFP4")
+# fp8 with the block-FP8 checkpoint (zai-org/GLM-5.3-Flash) as the model path
+QUANTIZATION = os.environ.get("GLM_53_FLASH_QUANTIZATION", "quark")
+# block-FP8 checkpoint uses HIP's raw FP8 MLA KV; Quark MXFP4 keeps bf16 KV
+KV_CACHE_DTYPE = "fp8_e4m3" if QUANTIZATION == "fp8" else "bfloat16"
 ENV = {"SGLANG_USE_AITER": "1", "AITER_ONLINE_TUNE": "0"}
 # The cookbook's MI355X high-throughput MXFP4 cell, except: a checkpoint whose shared
 # expert is MXFP4 (SGLang fuses it into the routed experts), EP 1 (the kernels shard
-# every expert by TP) and a bf16 KV cache. Without --enable-amd-monokernel, so a test
-# can launch the normal path too.
+# every expert by TP). Without --enable-amd-monokernel, so a test can launch the
+# normal path too.
 ARGS = [
     "--trust-remote-code",
     "--quantization",
-    "quark",
+    QUANTIZATION,
     "--tp-size",
     "4",
     "--ep-size",
@@ -33,7 +37,7 @@ ARGS = [
     "--dsa-decode-backend",
     "tilelang",
     "--kv-cache-dtype",
-    "bfloat16",
+    KV_CACHE_DTYPE,
     "--moe-runner-backend",
     "aiter",
     "--reasoning-parser",
@@ -56,3 +60,17 @@ MTP = [
 # The KDA state pool in bf16 (f32 without it). SGLang's HIP prefill takes a bf16
 # state with sgl-project/sglang#49036; without it, its Triton prefill runs
 BF16_STATE = ["--mamba-ssm-dtype", "bfloat16"]
+# The wide launch instead of the narrow ones: MTP with one draft chain of 6 tokens on
+# SGLang's ReplaySSM ring, so verify steps of 3 to 32 requests (18 to 192 rows) run
+# the wide launch and narrower ones SGLang's path
+WIDE_MTP = [
+    "--speculative-algorithm",
+    "EAGLE",
+    "--speculative-num-steps",
+    "5",
+    "--speculative-eagle-topk",
+    "1",
+    "--speculative-num-draft-tokens",
+    "6",
+    "--enable-linear-replayssm-spec",
+]
